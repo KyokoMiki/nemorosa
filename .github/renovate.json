@@ -12,6 +12,13 @@
   },
   "packageRules": [
     {
+      "description": "Ignore all Python version updates",
+      "matchPackageNames": [
+        "python"
+      ],
+      "enabled": false
+    },
+    {
       "description": "Group all Python dependencies",
       "matchManagers": [
         "pep621"
