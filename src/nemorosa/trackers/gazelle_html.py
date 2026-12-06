@@ -45,7 +45,7 @@ class GazelleParser(GazelleBase):
             logger.warning("No cookies provided")
 
     @_auth_retry
-    async def auth(self) -> None:
+    async def auth(self) -> None:  # pyright: ignore[reportIncompatibleVariableOverride]
         """Get authkey and passkey from server by performing a blank search.
 
         Raises:
