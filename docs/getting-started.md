@@ -4,7 +4,7 @@ This guide will help you install and configure Nemorosa for the first time.
 
 ## Prerequisites
 
-- Python 3.11+
+- Python 3.11.5+
 
 - One of the supported torrent clients with remote access enabled:
 
