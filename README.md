@@ -34,7 +34,7 @@ Unlike traditional music torrent cross-seeding tools that can only match torrent
 
 ## Prerequisites
 
-- Python 3.11+
+- Python 3.11.5+
 - One of the supported torrent clients with remote access enabled:
   - **Transmission**
   - **qBittorrent**
