@@ -622,7 +622,7 @@ class NemorosaDatabase:
 
     async def get_all_client_torrents_basic(
         self, client_key: str
-    ) -> dict[str, tuple[str, str]]:
+    ) -> dict[str, tuple[str, str | None]]:
         """Get basic info (name, download_dir) for all cached torrents of a client.
 
         Args:
