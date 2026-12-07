@@ -17,23 +17,31 @@ from torf import Torrent
 from . import config, logger
 from .config import LinkType
 
-# How libtorrent 2.1 rewrites a path element when it parses a .torrent file
-# (sanitize_append_path_element() with filter_path_character() and
-# valid_path_character() in src/torrent_info.cpp, branch RC_2_1; e.g. qBittorrent
-# 5.3.1 ships libtorrent 2.1.3). Non-Windows builds:
-#
+# Rule tables for how libtorrent rewrites a path element when it parses a
+# .torrent file: sanitize_append_path_element() with filter_path_character()
+# and valid_path_character() in src/torrent_info.cpp. They are str.translate()
+# tables: a code point maps to None (dropped) or "_" (replaced); everything else
+# is kept. Non-Windows builds only. Not modelled: Windows-only invalid
+# characters, all-dot or empty elements, and the 240-byte element truncation.
+PathRules = dict[int, str | None]
+
+# libtorrent 2.0 (branch RC_2_0):
+# - dropped: U+200E, U+200F, U+202A-U+202E (bidi marks/overrides), '/', '\\';
+# - replaced with "_": C0 controls (< U+0020, including NUL);
+# - kept: DEL, C1 controls and every other format character.
+LIBTORRENT_2_0_RULES: PathRules = {
+    **dict.fromkeys(range(0x20), "_"),
+    **dict.fromkeys(
+        (ord("/"), ord("\\"), 0x200E, 0x200F, *range(0x202A, 0x202F)), None
+    ),
+}
+
+# libtorrent 2.1 (branch RC_2_1; e.g. qBittorrent 5.3.1 ships 2.1.3):
 # - dropped: U+061C, U+200B-U+200F, U+202A-U+202E, U+2060-U+2064,
-#   U+2066-U+2069, U+FEFF (invisible / bidi formatting), and '/', '\\', NUL;
-# - replaced with "_": C0 controls (< U+0020), DEL (U+007F) and
-#   C1 controls (U+0080-U+009F);
-# - everything else (accents, combining marks, U+00AD SOFT HYPHEN, ...) is kept.
-#
-# libtorrent 2.0 (RC_2_0) differs: it drops only U+200E, U+200F and
-# U+202A-U+202E (plus '/', '\\'), replaces only C0 controls (including NUL)
-# with "_", and keeps DEL, C1 controls and the other format characters above.
-# Not modelled: Windows-only invalid characters, all-dot or empty elements, and
-# the 240-byte element truncation.
-_LIBTORRENT_PATH_TABLE: dict[int, str | None] = {
+#   U+2066-U+2069, U+FEFF (invisible / bidi formatting), '/', '\\', NUL;
+# - replaced with "_": C0 controls, DEL (U+007F), C1 controls (U+0080-U+009F);
+# - kept: everything else (accents, combining marks, U+00AD SOFT HYPHEN, ...).
+LIBTORRENT_2_1_RULES: PathRules = {
     **dict.fromkeys((*range(0x20), 0x7F, *range(0x80, 0xA0)), "_"),
     **dict.fromkeys(
         (
@@ -52,21 +60,33 @@ _LIBTORRENT_PATH_TABLE: dict[int, str | None] = {
 }
 
 
-def sanitize_path_element(name: str) -> str:
-    """Rewrite a single path element the way libtorrent 2.1 does on disk.
+def libtorrent_path_rules(version: str | None) -> PathRules:
+    """Rule table for a libtorrent version string such as ``"2.0.10.0"``.
 
-    Used when the client cannot report the file paths it will use: drops
-    invisible/bidi formatting characters, replaces control characters with
-    ``_`` and keeps everything else. See the comment on
-    ``_LIBTORRENT_PATH_TABLE`` for the exact rules and how libtorrent 2.0
-    differs.
+    2.1 and later get the 2.1 rules; anything older or unparsable gets 2.0's.
     """
-    return name.translate(_LIBTORRENT_PATH_TABLE)
+    try:
+        major, minor = (int(p) for p in (version or "").split(".")[:2])
+    except ValueError:
+        return LIBTORRENT_2_0_RULES
+    return LIBTORRENT_2_1_RULES if (major, minor) >= (2, 1) else LIBTORRENT_2_0_RULES
 
 
-def sanitize_rel_path(rel_path: str) -> str:
+def sanitize_path_element(name: str, rules: PathRules = LIBTORRENT_2_1_RULES) -> str:
+    """Rewrite a single path element the way libtorrent does on disk.
+
+    Used when the client cannot report the file paths it will use.
+
+    Args:
+        name: One path element (no separators expected).
+        rules: LIBTORRENT_2_1_RULES (default) or LIBTORRENT_2_0_RULES.
+    """
+    return name.translate(rules)
+
+
+def sanitize_rel_path(rel_path: str, rules: PathRules = LIBTORRENT_2_1_RULES) -> str:
     """Sanitize each component of a relative path (see sanitize_path_element)."""
-    return "/".join(sanitize_path_element(p) for p in rel_path.split("/"))
+    return "/".join(sanitize_path_element(p, rules) for p in rel_path.split("/"))
 
 
 def _safe_stat_dev(path: Path) -> int | None:
@@ -407,7 +427,7 @@ def create_file_links_for_torrent(
     local_torrent_name: str,
     file_mapping: dict,
     link_dir: str,
-    sanitize: bool = False,
+    path_rules: PathRules | None = None,
 ) -> Path | None:
     """Create file links for a torrent instead of renaming files.
 
@@ -421,8 +441,8 @@ def create_file_links_for_torrent(
         local_torrent_name: Torrent name.
         file_mapping: File mapping for linking operations.
         link_dir: Subdirectory name under the link root directory.
-        sanitize: If True, rewrite each link path element the way libtorrent
-            2.1 does (see sanitize_path_element).
+        path_rules: If given, rewrite each link path element with these
+            libtorrent rules (see sanitize_path_element).
 
     Returns:
         Parent directory of the linked torrent (link_root/link_dir), or
@@ -444,8 +464,10 @@ def create_file_links_for_torrent(
             rel_path: posixpath.join(torrent_object.name, new_name)
             for rel_path, new_name in file_mapping.items()
         }
-        if sanitize:
-            link_paths = {k: sanitize_rel_path(v) for k, v in link_paths.items()}
+        if path_rules is not None:
+            link_paths = {
+                k: sanitize_rel_path(v, path_rules) for k, v in link_paths.items()
+            }
 
         return create_file_links_at_paths(
             local_download_dir / local_torrent_name,

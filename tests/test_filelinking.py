@@ -8,11 +8,14 @@ from torf import Torrent
 
 from nemorosa.config import LinkType
 from nemorosa.filelinking import (
+    LIBTORRENT_2_0_RULES,
+    LIBTORRENT_2_1_RULES,
     create_file_links_for_torrent,
+    libtorrent_path_rules,
     sanitize_path_element,
 )
 
-# --- sanitize_path_element (libtorrent 2.1 rules) ---
+# --- sanitize_path_element (default: libtorrent 2.1 rules) ---
 
 
 @pytest.mark.parametrize(
@@ -67,6 +70,60 @@ def test_sanitize_keeps_other_characters(name: str) -> None:
     assert sanitize_path_element(name) == name  # nosec B101
 
 
+# --- LIBTORRENT_2_0_RULES ---
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        # Only the bidi marks and embeddings/overrides are dropped
+        ("Artist\u200e - Album", "Artist - Album"),
+        ("a\u200fb\u202ac\u202ed", "abcd"),
+        ("AC/DC", "ACDC"),
+        ("a\\b", "ab"),
+        # C0 controls, NUL included, become "_"
+        ("a\x01b\tc", "a_b_c"),
+        ("a\x00b", "a_b"),
+    ],
+)
+def test_sanitize_2_0_rewrites(raw: str, expected: str) -> None:
+    """Dropped and replaced code points follow libtorrent 2.0."""
+    assert sanitize_path_element(raw, LIBTORRENT_2_0_RULES) == expected  # nosec B101
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        # C1 controls and DEL are kept by 2.0
+        "Mark\u0092s Theme.flac",
+        "a\x7fb\x85c",
+        # Format characters 2.1 drops are kept by 2.0
+        "a\u200bb\u200dc\u2060d\u2067e\ufefff\u061cg",
+        "Some\u00adthing.flac",
+        "Bjo\u0308rk - Cafe\u0301",
+    ],
+)
+def test_sanitize_2_0_keeps_other_characters(name: str) -> None:
+    """Characters libtorrent 2.0 keeps pass through unchanged."""
+    assert sanitize_path_element(name, LIBTORRENT_2_0_RULES) == name  # nosec B101
+
+
+@pytest.mark.parametrize(
+    ("version", "rules"),
+    [
+        ("2.1.3.0", LIBTORRENT_2_1_RULES),
+        ("2.2.0", LIBTORRENT_2_1_RULES),
+        ("2.0.10.0", LIBTORRENT_2_0_RULES),
+        ("1.2.19.0", LIBTORRENT_2_0_RULES),
+        (None, LIBTORRENT_2_0_RULES),
+        ("unknown", LIBTORRENT_2_0_RULES),
+    ],
+)
+def test_rules_by_libtorrent_version(version: str | None, rules: dict) -> None:
+    """2.1+ gets the 2.1 table; older or unknown versions get 2.0's."""
+    assert libtorrent_path_rules(version) is rules  # nosec B101
+
+
 def _torrent(files: list[dict], name: str = "Album") -> Torrent:
     """Build a multi-file Torrent from raw info-dict file entries."""
     t = Torrent()
@@ -100,7 +157,7 @@ def test_create_links_sanitized_on_disk(tmp_path: Path) -> None:
             "Local Album",
             {"01.flac": "Mark\u0092s Theme.flac"},
             "tracker",
-            sanitize=True,
+            path_rules=LIBTORRENT_2_1_RULES,
         )
 
     assert result == link_root / "tracker"  # nosec B101

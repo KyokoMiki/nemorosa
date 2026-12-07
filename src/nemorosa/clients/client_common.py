@@ -32,6 +32,7 @@ from torf import Torrent
 
 from nemorosa import config, filecompare, logger
 from nemorosa.config import DownloaderConfig
+from nemorosa.filelinking import LIBTORRENT_2_1_RULES, PathRules
 
 if TYPE_CHECKING:
     from nemorosa.db import NemorosaDatabase
@@ -176,6 +177,9 @@ class TorrentClient(ABC):
     # Class attribute: whether get_client_file_paths can report the on-disk
     # paths of a just-added torrent (lets linking mode link at exactly those)
     supports_client_file_paths = False
+    # libtorrent filename rules this client follows (see filelinking); clients
+    # that know their libtorrent version may set it per instance
+    libtorrent_path_rules: PathRules = LIBTORRENT_2_1_RULES
 
     def __init__(
         self,
@@ -208,14 +212,16 @@ class TorrentClient(ABC):
         return self.downloader_config.client_key
 
     @property
-    def should_sanitize_link_paths(self) -> bool:
-        """Whether to sanitize link-path elements to match this client's on-disk names.
+    def link_path_rules(self) -> PathRules | None:
+        """libtorrent rules to rewrite link-path elements with, or None.
 
-        Resolves the per-client ``sanitize_paths`` config (client-aware default).
-        Used when linking without client-reported paths (see
-        ``supports_client_file_paths``).
+        Resolves the per-client ``sanitize_paths`` config (client-aware default)
+        to this client's rule table. Used when linking without client-reported
+        paths (see ``supports_client_file_paths``).
         """
-        return self.downloader_config.effective_sanitize_paths
+        if not self.downloader_config.effective_sanitize_paths:
+            return None
+        return self.libtorrent_path_rules
 
     async def get_client_file_paths(
         self, torrent_hash: str
