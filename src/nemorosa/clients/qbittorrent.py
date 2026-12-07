@@ -8,6 +8,7 @@ import posixpath
 import time
 from typing import TYPE_CHECKING
 
+import anyio
 import qbittorrentapi
 from anyio import Path
 from asyncer import asyncify
@@ -35,6 +36,12 @@ if TYPE_CHECKING:
 
 # Category suffix for duplicate categories feature
 CATEGORY_SUFFIX = ".nemorosa"
+
+# How long to wait for a just-added torrent's file list. qBittorrent < 5.2
+# answers torrents/add before the torrent exists, so torrents/files can 404
+# for a moment.
+FILE_LIST_TIMEOUT = 10.0
+FILE_LIST_POLL_INTERVAL = 0.5
 
 # State mapping for qBittorrent torrent client
 QBITTORRENT_STATE_MAPPING = {
@@ -105,6 +112,8 @@ _QBITTORRENT_FIELD_SPECS = {
 
 class QBittorrentClient(TorrentClient):
     """qBittorrent torrent client implementation."""
+
+    supports_client_file_paths = True
 
     def __init__(
         self,
@@ -281,6 +290,46 @@ class QBittorrentClient(TorrentClient):
                 for h in torrent_hashes
                 if h in self._torrent_states_cache
             }
+
+    async def get_client_file_paths(
+        self, torrent_hash: str
+    ) -> list[tuple[str, int]] | None:
+        """Get the file paths qBittorrent will use for an added torrent.
+
+        Reads torrents/files, whose names already carry libtorrent's filename
+        sanitization and qBittorrent's content layout (root folder handling).
+        Polls briefly, since the torrent may not be listed right after
+        torrents/add.
+
+        Args:
+            torrent_hash: Hash of a torrent already added to qBittorrent.
+
+        Returns:
+            ``(path, size)`` of every file in torrent order, relative to the
+            save path, or None if the list could not be read in time.
+        """
+        deadline = anyio.current_time() + FILE_LIST_TIMEOUT
+        while True:
+            try:
+                files = await asyncify(self.client.torrents_files)(
+                    torrent_hash=torrent_hash
+                )
+                if files:
+                    # qBittorrent lists files in file-index (torrent) order
+                    return [(f.name, f.size) for f in files]
+            except qbittorrentapi.NotFound404Error:
+                pass
+            except Exception as e:
+                logger.warning("Failed to get file list for %s: %s", torrent_hash, e)
+                return None
+            if anyio.current_time() >= deadline:
+                logger.warning(
+                    "File list for %s not available after %ss",
+                    torrent_hash,
+                    FILE_LIST_TIMEOUT,
+                )
+                return None
+            await anyio.sleep(FILE_LIST_POLL_INTERVAL)
 
     # endregion
 

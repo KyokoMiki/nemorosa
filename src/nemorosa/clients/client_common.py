@@ -9,7 +9,7 @@ import logging
 import posixpath
 import shutil
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from itertools import groupby
@@ -163,6 +163,9 @@ class TorrentClient(ABC):
     # Class attribute: whether client supports fast resume
     # (skip verification on hash mismatch)
     supports_fast_resume = False
+    # Class attribute: whether get_client_file_paths can report the on-disk
+    # paths of a just-added torrent (lets linking mode link at exactly those)
+    supports_client_file_paths = False
 
     def __init__(
         self,
@@ -199,8 +202,26 @@ class TorrentClient(ABC):
         """Whether to sanitize link-path elements to match this client's on-disk names.
 
         Resolves the per-client ``sanitize_paths`` config (client-aware default).
+        Used when linking without client-reported paths (see
+        ``supports_client_file_paths``).
         """
         return self.downloader_config.effective_sanitize_paths
+
+    async def get_client_file_paths(
+        self, torrent_hash: str
+    ) -> list[tuple[str, int]] | None:
+        """Get the file paths the client will use for an added torrent.
+
+        Only meaningful when ``supports_client_file_paths`` is True.
+
+        Args:
+            torrent_hash: Hash of a torrent already added to the client.
+
+        Returns:
+            ``(path, size)`` of every file in torrent order, relative to the
+            torrent's save path, or None if unavailable.
+        """
+        return None
 
     # region Abstract Public
 
@@ -913,6 +934,7 @@ class TorrentClient(ABC):
         rename_map: dict,
         hash_match: bool,
         local_torrent_hash: str = "",
+        on_added: Callable[[str], Awaitable[None]] | None = None,
     ) -> tuple[bool, bool]:
         """Inject torrent into client (includes complete logic).
 
@@ -926,6 +948,9 @@ class TorrentClient(ABC):
             hash_match (bool): Whether this is a hash match, if True, skip verification.
             local_torrent_hash (str): Hash of the original local torrent.
                 Used for duplicate_categories feature.
+            on_added: Optional coroutine called with the torrent hash once the
+                torrent is added (stopped), before renaming and verification.
+                An exception from it fails the injection.
 
         Returns:
             tuple[bool, bool]: (success, verified) where:
@@ -979,6 +1004,8 @@ class TorrentClient(ABC):
             raise
 
         try:
+            if on_added is not None:
+                await on_added(torrent_hash)
             should_verify = await self._perform_torrent_rename_and_verify(
                 torrent_hash=torrent_hash,
                 current_name=current_name,
