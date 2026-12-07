@@ -1,7 +1,8 @@
 """Linking-mode injection into qBittorrent at client-reported file paths.
 
-The torrent is added stopped, its file list is read back from qBittorrent,
-links are created at exactly those paths, and only then is it rechecked.
+The torrent is added stopped and renamed, its file list is read back from
+qBittorrent, links are created at exactly those paths, and only then is it
+rechecked.
 qBittorrent's WebAPI is mocked; files are linked on a real temp filesystem.
 """
 
@@ -12,7 +13,11 @@ import pytest
 import qbittorrentapi
 from torf import Torrent
 
-from nemorosa.clients.client_common import ClientTorrentFile, ClientTorrentInfo
+from nemorosa.clients.client_common import (
+    ClientTorrentFile,
+    ClientTorrentInfo,
+    TorrentClient,
+)
 from nemorosa.clients.qbittorrent import QBittorrentClient
 from nemorosa.config import LinkType
 from nemorosa.core.injector import TorrentInjector
@@ -150,6 +155,35 @@ async def test_file_paths_none_on_api_error(qbit: QBittorrentClient) -> None:
 # --- Injection flow ---
 
 
+class FakeQbitFolders:
+    """Models how qBittorrent reports and renames a torrent's root folder.
+
+    The root starts as libtorrent's sanitized name and torrents/files reports
+    it. rename_folder moves it to the new name verbatim (libtorrent does not
+    sanitize renames) and 409s for a folder that does not exist.
+    """
+
+    def __init__(self, qbit: QBittorrentClient, root: str, files: list) -> None:
+        self.root = root
+        self.files = files
+        self.renamed_to: list[str] = []
+        qbit.client.torrents_files.side_effect = self.torrents_files
+        qbit.client.torrents_rename_folder.side_effect = self.rename_folder
+
+    def torrents_files(self, torrent_hash: str):
+        return _files(*((f"{self.root}/{n}", size) for n, size in self.files))
+
+    def rename_folder(self, torrent_hash: str, old_path: str, new_path: str):
+        if old_path != self.root:
+            raise qbittorrentapi.Conflict409Error("Invalid path")
+        self.renamed_to.append(new_path)
+        self.root = new_path
+
+
+def _all_paths(root: Path) -> list[str]:
+    return [str(p) for p in root.rglob("*")]
+
+
 async def test_links_at_client_reported_names(
     cfg: MagicMock,
     qbit: QBittorrentClient,
@@ -158,11 +192,11 @@ async def test_links_at_client_reported_names(
     matched: Torrent,
     tmp_path: Path,
 ) -> None:
-    """Links use qBittorrent's name; the torrent is added stopped, then
-    rechecked, and left stopped for post-processing to start."""
-    qbit.client.torrents_files.return_value = _files((f"Album/{CLIENT_NAME}", 5))
+    """Links use qBittorrent's names after the rename; the torrent is added
+    stopped, then rechecked, and left stopped for post-processing to start."""
+    fake = FakeQbitFolders(qbit, "Album", [(CLIENT_NAME, 5)])
     events: list[str] = []
-    link = tmp_path / "links" / "tracker" / "Album" / CLIENT_NAME
+    link = tmp_path / "links" / "tracker" / "Local Album" / CLIENT_NAME
     qbit.client.torrents_add.side_effect = lambda **_: events.append("add") or "Ok."
     qbit.client.torrents_recheck.side_effect = lambda **_: events.append(
         f"recheck(link exists={link.exists()})"
@@ -173,6 +207,7 @@ async def test_links_at_client_reported_names(
     )
 
     assert ok is True  # nosec B101
+    assert fake.renamed_to == ["Local Album"]  # nosec B101
     assert link.read_bytes() == b"audio"  # nosec B101
     assert not (link.parent / RAW_NAME).exists()  # nosec B101
     assert events == ["add", "recheck(link exists=True)"]  # nosec B101
@@ -184,6 +219,47 @@ async def test_links_at_client_reported_names(
     qbit.client.torrents_resume.assert_not_called()
 
 
+async def test_rename_target_is_sanitized_source_root(
+    cfg: MagicMock,
+    qbit: QBittorrentClient,
+    no_sleep: None,
+    matched: Torrent,
+    tmp_path: Path,
+) -> None:
+    """A source whose raw name has U+200B is on disk (and reported by the
+    client) without them; the rename target and the links must match that."""
+    raw_name = "Milo - Who Told You To Think\u200b\u200b\u200b!\u200b!"
+    clean_name = "Milo - Who Told You To Think!!"
+    (tmp_path / "links").mkdir()
+    (tmp_path / "downloads" / clean_name).mkdir(parents=True)
+    (tmp_path / "downloads" / clean_name / "01 Theme.flac").write_bytes(b"audio")
+    local = ClientTorrentInfo(
+        hash="local",
+        name=raw_name,
+        files=[
+            ClientTorrentFile(name=f"{clean_name}/01 Theme.flac", size=5, progress=1.0)
+        ],
+        download_dir=str(tmp_path / "downloads"),
+    )
+    fake = FakeQbitFolders(qbit, "Album", [(CLIENT_NAME, 5)])
+
+    ok = await TorrentInjector().inject_matched_torrent(
+        qbit, matched, local, link_dir="tracker"
+    )
+
+    assert ok is True  # nosec B101
+    assert fake.renamed_to == [clean_name]  # nosec B101
+    qbit.client.torrents_rename.assert_called_once_with(
+        torrent_hash=matched.infohash, new_torrent_name=clean_name
+    )
+    link = tmp_path / "links" / "tracker" / clean_name / CLIENT_NAME
+    assert link.read_bytes() == b"audio"  # nosec B101
+    reported = [f.name for f in fake.torrents_files(matched.infohash)]
+    assert reported == [f"{clean_name}/{CLIENT_NAME}"]  # nosec B101
+    every_path = _all_paths(tmp_path / "links") + reported + fake.renamed_to
+    assert not [p for p in every_path if "\u200b" in p]  # nosec B101
+
+
 async def test_falls_back_to_sanitized_names(
     cfg: MagicMock,
     qbit: QBittorrentClient,
@@ -192,7 +268,8 @@ async def test_falls_back_to_sanitized_names(
     matched: Torrent,
     tmp_path: Path,
 ) -> None:
-    """If the file list cannot be read, links use libtorrent 2.1 rules."""
+    """If the file list cannot be read, links use libtorrent 2.1 rules under
+    the rename target."""
     qbit.client.torrents_files.side_effect = qbittorrentapi.APIConnectionError("x")
 
     ok = await TorrentInjector().inject_matched_torrent(
@@ -200,13 +277,18 @@ async def test_falls_back_to_sanitized_names(
     )
 
     assert ok is True  # nosec B101
-    link = tmp_path / "links" / "tracker" / "Album" / CLIENT_NAME
+    link = tmp_path / "links" / "tracker" / "Local Album" / CLIENT_NAME
     assert link.read_bytes() == b"audio"  # nosec B101
-    assert qbit.client.method_calls.index(  # nosec B101
-        call.torrents_recheck(torrent_hashes=matched.infohash)
-    ) > qbit.client.method_calls.index(
-        call.torrents_files(torrent_hash=matched.infohash)
+    calls = qbit.client.method_calls
+    hash_ = matched.infohash
+    rename = calls.index(
+        call.torrents_rename_folder(
+            torrent_hash=hash_, old_path="Album", new_path="Local Album"
+        )
     )
+    files = calls.index(call.torrents_files(torrent_hash=hash_))
+    recheck = calls.index(call.torrents_recheck(torrent_hashes=hash_))
+    assert rename < files < recheck  # nosec B101
 
 
 async def test_injection_fails_when_no_link_is_created(
@@ -217,12 +299,14 @@ async def test_injection_fails_when_no_link_is_created(
     matched: Torrent,
 ) -> None:
     """No links at all fails the injection instead of rechecking nothing."""
-    qbit.client.torrents_files.return_value = _files((f"Album/{CLIENT_NAME}", 5))
+    FakeQbitFolders(qbit, "Album", [(CLIENT_NAME, 5)])
     (Path(local.download_dir) / "Local Album" / "01 Theme.flac").unlink()
 
-    ok = await TorrentInjector().inject_matched_torrent(
-        qbit, matched, local, link_dir="tracker"
-    )
+    retrying = TorrentClient._perform_torrent_rename_and_verify.retry  # pyright: ignore[reportFunctionMemberAccess]
+    with patch.object(retrying, "sleep", AsyncMock()):
+        ok = await TorrentInjector().inject_matched_torrent(
+            qbit, matched, local, link_dir="tracker"
+        )
 
     assert ok is False  # nosec B101
     qbit.client.torrents_recheck.assert_not_called()

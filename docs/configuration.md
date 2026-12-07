@@ -458,7 +458,7 @@ How nemorosa names link paths for clients that cannot report their own file path
 
 libtorrent-based clients (qBittorrent, Deluge) rewrite some characters in file and folder names when they read a torrent: invisible or bidi formatting characters such as U+200E (LEFT-TO-RIGHT MARK) are dropped, and control characters are replaced with `_` (for example, a file name containing the C1 control character U+0092 between `Mark` and `s Theme.flac` is saved as `Mark_s Theme.flac`). If the link nemorosa creates is named differently from the file the client looks for, the client finds nothing and the torrent stays stuck at 0%.
 
-**qBittorrent does not use this option** (unless its file list cannot be read). nemorosa adds the torrent stopped, reads back the exact file paths qBittorrent reports (which also reflect its content layout setting), creates the links at those paths, and then rechecks the torrent.
+**qBittorrent does not use this option** (unless its file list cannot be read). nemorosa adds the torrent stopped, renames its root folder to the source torrent's folder name as it is on disk (with the characters above already removed, since qBittorrent does not clean up names passed to a rename), reads back the exact file paths qBittorrent reports (which also reflect its content layout setting), creates the links at those paths, and then rechecks the torrent. If the file list cannot be read, the links are placed under that same folder name using the rules below.
 
 For other clients, and as the fallback for qBittorrent, `sanitize_paths` rewrites each link path element using the rules of libtorrent 2.1 (e.g. qBittorrent 5.3.1 ships libtorrent 2.1.3):
 

@@ -1,5 +1,6 @@
 """Torrent injection logic for nemorosa."""
 
+import posixpath
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -15,10 +16,32 @@ from nemorosa.filelinking import (
     create_file_links_for_torrent,
     get_link_target_dir,
     map_links_to_client_paths,
+    sanitize_path_element,
+    sanitize_rel_path,
 )
 
 # Type alias for the link function signature
 LinkFn = Callable[[Torrent, Path, str, dict[str, Any], str, bool], Path | None]
+
+
+def _client_source_root(info: ClientTorrentInfo) -> tuple[str, dict[str, int]]:
+    """Root folder of a local torrent as the client reports its files.
+
+    A torrent's name can carry characters (e.g. U+200B) that libtorrent dropped
+    from the on-disk paths. When every reported file sits under the sanitized
+    name, that is the real folder.
+
+    Returns:
+        (root folder name, file dictionary relative to that root).
+    """
+    clean = sanitize_path_element(info.name)
+    if (
+        clean != info.name
+        and info.files
+        and all(f.name.startswith(f"{clean}/") for f in info.files)
+    ):
+        return clean, {posixpath.relpath(f.name, clean): f.size for f in info.files}
+    return info.name, info.fdict
 
 
 class TorrentInjector:
@@ -113,18 +136,19 @@ class TorrentInjector:
             config.cfg.linking.enable_linking
             and torrent_client.supports_client_file_paths
         ):
+            source_root, local_fdict = _client_source_root(local_torrent_info)
             target_dir = await asyncify(get_link_target_dir)(
-                Path(local_torrent_info.download_dir), local_torrent_info.name, link_dir
+                Path(local_torrent_info.download_dir), source_root, link_dir
             )
             if target_dir is not None:
                 return await self._inject_linked_at_client_paths(
                     torrent_client,
                     matched_torrent,
                     local_torrent_info,
-                    generate_link_map(local_torrent_info.fdict, matched_fdict),
+                    Path(local_torrent_info.download_dir) / source_root,
+                    generate_link_map(local_fdict, matched_fdict),
                     rename_map,
                     target_dir,
-                    link_dir,
                 )
 
         final_download_dir = await self.prepare_linked_download_dir(
@@ -156,35 +180,40 @@ class TorrentInjector:
         torrent_client: TorrentClient,
         matched_torrent: Torrent,
         local_torrent_info: ClientTorrentInfo,
+        source_dir: Path,
         file_mapping: dict[str, str],
         rename_map: dict[str, str],
         target_dir: Path,
-        link_dir: str,
     ) -> bool:
-        """Inject stopped, then link files at the paths the client reports.
+        """Inject stopped, rename, then link files at the paths the client reports.
 
         The client, not nemorosa, decides the on-disk names (libtorrent's
         filename sanitization differs between versions, and the content layout
         setting can drop or add the root folder). So the torrent is added
-        stopped into the link directory first, its file list is read back, and
-        the links are created at exactly those paths before the recheck.
-        Falls back to the computed (optionally sanitized) paths if the file
-        list cannot be read or aligned.
+        stopped into the link directory, renamed, its file list is read back,
+        and the links are created at exactly those paths before the recheck.
+        Falls back to computed paths if the file list cannot be read or aligned.
 
         Args:
             torrent_client: Client that supports reporting file paths.
             matched_torrent: The matched torrent to inject.
             local_torrent_info: Local torrent information.
+            source_dir: Directory holding the local torrent's files.
             file_mapping: Local relative path -> torrent relative path.
             rename_map: File rename mapping.
             target_dir: Save path for the injected torrent (link_root/link_dir).
-            link_dir: Subdirectory name under the link root directory.
 
         Returns:
             True if injection was successful, False otherwise.
         """
         local_name = local_torrent_info.name
-        source_dir = Path(local_torrent_info.download_dir) / local_name
+        # Rename the cross-seed's root to the source's name with libtorrent's
+        # sanitization applied (what the client has on disk). libtorrent
+        # sanitizes names when it parses a torrent but not when it renames, so
+        # renaming to a raw name (e.g. one with U+200B) would put the invisible
+        # characters back into the path.
+        rename_to = sanitize_path_element(local_name)
+        sanitize = torrent_client.should_sanitize_link_paths
 
         async def link_files(torrent_hash: str) -> None:
             client_files = await torrent_client.get_client_file_paths(torrent_hash)
@@ -193,25 +222,22 @@ class TorrentInjector:
                 if client_files is not None
                 else None
             )
-            if link_paths is not None:
-                linked = await asyncify(create_file_links_at_paths)(
-                    source_dir, target_dir, link_paths, local_name
-                )
-            else:
+            if link_paths is None:
                 logger.warning(
                     "Could not use the client's file list for %s; "
                     "linking at computed paths (sanitize_paths=%s)",
                     local_name,
-                    torrent_client.should_sanitize_link_paths,
+                    sanitize,
                 )
-                linked = await asyncify(self.link_fn)(
-                    matched_torrent,
-                    Path(local_torrent_info.download_dir),
-                    local_name,
-                    file_mapping,
-                    link_dir,
-                    torrent_client.should_sanitize_link_paths,
-                )
+                link_paths = {
+                    local: posixpath.join(
+                        rename_to, sanitize_rel_path(remote) if sanitize else remote
+                    )
+                    for local, remote in file_mapping.items()
+                }
+            linked = await asyncify(create_file_links_at_paths)(
+                source_dir, target_dir, link_paths, local_name
+            )
             if linked is None:
                 raise RuntimeError(f"Failed to create file links for {local_name}")
 
@@ -224,7 +250,7 @@ class TorrentInjector:
         success, _ = await torrent_client.inject_torrent(
             matched_torrent,
             str(target_dir),
-            local_name,
+            rename_to,
             rename_map,
             False,
             local_torrent_info.hash,

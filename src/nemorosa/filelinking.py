@@ -63,7 +63,7 @@ def sanitize_path_element(name: str) -> str:
     return name.translate(_LIBTORRENT_PATH_TABLE)
 
 
-def _sanitize_rel_path(rel_path: str) -> str:
+def sanitize_rel_path(rel_path: str) -> str:
     """Sanitize each component of a relative path (see sanitize_path_element)."""
     return "/".join(sanitize_path_element(p) for p in rel_path.split("/"))
 
@@ -447,7 +447,7 @@ def create_file_links_for_torrent(
             for rel_path, new_name in file_mapping.items()
         }
         if sanitize:
-            link_paths = {k: _sanitize_rel_path(v) for k, v in link_paths.items()}
+            link_paths = {k: sanitize_rel_path(v) for k, v in link_paths.items()}
 
         return create_file_links_at_paths(
             local_download_dir / local_torrent_name,

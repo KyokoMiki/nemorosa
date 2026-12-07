@@ -949,8 +949,9 @@ class TorrentClient(ABC):
             local_torrent_hash (str): Hash of the original local torrent.
                 Used for duplicate_categories feature.
             on_added: Optional coroutine called with the torrent hash once the
-                torrent is added (stopped), before renaming and verification.
-                An exception from it fails the injection.
+                torrent is added (stopped) and renamed, before verification.
+                It may run again if the rename/verify step is retried. An
+                exception from it fails the injection.
 
         Returns:
             tuple[bool, bool]: (success, verified) where:
@@ -1004,8 +1005,6 @@ class TorrentClient(ABC):
             raise
 
         try:
-            if on_added is not None:
-                await on_added(torrent_hash)
             should_verify = await self._perform_torrent_rename_and_verify(
                 torrent_hash=torrent_hash,
                 current_name=current_name,
@@ -1013,6 +1012,7 @@ class TorrentClient(ABC):
                 rename_map=rename_map,
                 name_differs=name_differs,
                 hash_match=hash_match,
+                on_added=on_added,
             )
             logger.success("Torrent injected successfully")
             return True, should_verify
@@ -1043,6 +1043,7 @@ class TorrentClient(ABC):
         rename_map: dict[str, str],
         name_differs: bool,
         hash_match: bool,
+        on_added: Callable[[str], Awaitable[None]] | None = None,
     ) -> bool:
         """Perform torrent rename and verification with retry logic.
 
@@ -1056,6 +1057,8 @@ class TorrentClient(ABC):
             rename_map: File rename mapping.
             name_differs: Whether the torrent name differs from local name.
             hash_match: Whether this is a hash match.
+            on_added: Optional coroutine run after renaming, before verifying
+                (see inject_torrent).
 
         Returns:
             True if verification was performed, False otherwise.
@@ -1091,6 +1094,9 @@ class TorrentClient(ABC):
                         torrent_file_name,
                         local_file_name,
                     )
+
+        if on_added is not None:
+            await on_added(torrent_hash)
 
         # Verify torrent (if renaming was performed or not hash match for
         # clients without fast resume)
