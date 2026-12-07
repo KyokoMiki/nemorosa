@@ -54,11 +54,11 @@ _LIBTORRENT_PATH_TABLE: dict[int, str | None] = {
 def sanitize_path_element(name: str) -> str:
     """Rewrite a single path element the way libtorrent 2.1 does on disk.
 
-    Used as the fallback when the client cannot report the file paths it will
-    use (see ``map_links_to_client_paths``): drops invisible/bidi formatting
-    characters, replaces control characters with ``_`` and keeps everything
-    else. See the comment on ``_LIBTORRENT_PATH_TABLE`` for the exact rules and
-    how libtorrent 2.0 differs.
+    Used when the client cannot report the file paths it will use: drops
+    invisible/bidi formatting characters, replaces control characters with
+    ``_`` and keeps everything else. See the comment on
+    ``_LIBTORRENT_PATH_TABLE`` for the exact rules and how libtorrent 2.0
+    differs.
     """
     return name.translate(_LIBTORRENT_PATH_TABLE)
 
@@ -66,51 +66,6 @@ def sanitize_path_element(name: str) -> str:
 def sanitize_rel_path(rel_path: str) -> str:
     """Sanitize each component of a relative path (see sanitize_path_element)."""
     return "/".join(sanitize_path_element(p) for p in rel_path.split("/"))
-
-
-def map_links_to_client_paths(
-    torrent_object: Torrent,
-    file_mapping: dict[str, str],
-    client_files: list[tuple[str, int]],
-) -> dict[str, str] | None:
-    """Point a link map at the file paths the torrent client reports.
-
-    Args:
-        torrent_object: The torrent that was added to the client.
-        file_mapping: Local relative path -> torrent relative path (without the
-            torrent's root folder), as produced by ``generate_link_map``.
-        client_files: ``(path, size)`` of every file in torrent order, as the
-            client reports it, relative to the torrent's save path. These paths
-            already carry the client's own sanitization and content layout.
-
-    Returns:
-        Local relative path -> client-reported path, or None if the client's
-        file list cannot be aligned with the torrent's (count or sizes differ).
-    """
-    info = torrent_object.metainfo["info"]
-    if "files" in info:
-        torrent_files = [
-            ("/".join(f["path"]), f["length"])
-            for f in info["files"]
-            # BEP 47 padding files are hidden from client file lists
-            if "p" not in f.get("attr", "")
-        ]
-    else:
-        torrent_files = [("", torrent_object.size)]
-
-    if len(torrent_files) != len(client_files):
-        return None
-    client_paths: dict[str, str] = {}
-    for (torrent_path, torrent_size), (client_path, client_size) in zip(
-        torrent_files, client_files, strict=True
-    ):
-        if torrent_size != client_size:
-            return None
-        client_paths[torrent_path] = client_path
-
-    if not all(remote in client_paths for remote in file_mapping.values()):
-        return None
-    return {local: client_paths[remote] for local, remote in file_mapping.items()}
 
 
 def _safe_stat_dev(path: Path) -> int | None:

@@ -1,11 +1,13 @@
 """Linking-mode injection into qBittorrent at client-reported file paths.
 
+Both entry points (matched injection and reverse announce) are covered.
 The torrent is added stopped and renamed, its file list is read back from
 qBittorrent, links are created at exactly those paths, and only then is it
 rechecked.
 qBittorrent's WebAPI is mocked; files are linked on a real temp filesystem.
 """
 
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -21,6 +23,8 @@ from nemorosa.clients.client_common import (
 from nemorosa.clients.qbittorrent import QBittorrentClient
 from nemorosa.config import LinkType
 from nemorosa.core.injector import TorrentInjector
+from nemorosa.core.models import ProcessStatus
+from nemorosa.core.processor import NemorosaCore
 
 pytestmark = pytest.mark.anyio
 
@@ -154,6 +158,51 @@ async def test_file_paths_none_on_api_error(qbit: QBittorrentClient) -> None:
 
 # --- Injection flow ---
 
+Inject = Callable[[Torrent, ClientTorrentInfo], Awaitable[bool]]
+
+
+@pytest.fixture(params=["matched", "reverse_announce"])
+def inject(request: pytest.FixtureRequest, qbit: QBittorrentClient) -> Inject:
+    """Run an injection through either entry point that links at client paths.
+
+    "matched" is TorrentInjector.inject_matched_torrent (as a hash match, which
+    must still be checked); "reverse_announce" is
+    NemorosaCore._inject_reverse_announce, whose tracker file list
+    deliberately disagrees with the client's names.
+    """
+    if request.param == "matched":
+
+        async def run_matched(torrent: Torrent, local: ClientTorrentInfo) -> bool:
+            return await TorrentInjector().inject_matched_torrent(
+                qbit, torrent, local, link_dir="tracker", hash_match=True
+            )
+
+        return run_matched
+
+    core = NemorosaCore(
+        torrent_clients=[qbit],
+        database=MagicMock(),
+        searcher=MagicMock(),
+        target_apis=[],
+    )
+    qbit.track_verification = AsyncMock()
+
+    async def run_reverse(torrent: Torrent, local: ClientTorrentInfo) -> bool:
+        api = MagicMock(link_dir="tracker")
+        api.download_torrent = AsyncMock(return_value=torrent)
+        response = await core._inject_reverse_announce(
+            qbit,
+            api,
+            "1",
+            "name",
+            "https://tracker.example/1",
+            local,
+            {RAW_NAME: 5},
+        )
+        return response.status == ProcessStatus.SUCCESS
+
+    return run_reverse
+
 
 class FakeQbitFolders:
     """Models how qBittorrent reports and renames a torrent's root folder.
@@ -185,6 +234,7 @@ def _all_paths(root: Path) -> list[str]:
 
 
 async def test_links_at_client_reported_names(
+    inject: Inject,
     cfg: MagicMock,
     qbit: QBittorrentClient,
     no_sleep: None,
@@ -202,9 +252,7 @@ async def test_links_at_client_reported_names(
         f"recheck(link exists={link.exists()})"
     )
 
-    ok = await TorrentInjector().inject_matched_torrent(
-        qbit, matched, local, link_dir="tracker", hash_match=True
-    )
+    ok = await inject(matched, local)
 
     assert ok is True  # nosec B101
     assert fake.renamed_to == ["Local Album"]  # nosec B101
@@ -220,6 +268,7 @@ async def test_links_at_client_reported_names(
 
 
 async def test_rename_target_is_sanitized_source_root(
+    inject: Inject,
     cfg: MagicMock,
     qbit: QBittorrentClient,
     no_sleep: None,
@@ -243,9 +292,7 @@ async def test_rename_target_is_sanitized_source_root(
     )
     fake = FakeQbitFolders(qbit, "Album", [(CLIENT_NAME, 5)])
 
-    ok = await TorrentInjector().inject_matched_torrent(
-        qbit, matched, local, link_dir="tracker"
-    )
+    ok = await inject(matched, local)
 
     assert ok is True  # nosec B101
     assert fake.renamed_to == [clean_name]  # nosec B101
@@ -261,6 +308,7 @@ async def test_rename_target_is_sanitized_source_root(
 
 
 async def test_rename_target_is_client_reported_root(
+    inject: Inject,
     cfg: MagicMock,
     qbit: QBittorrentClient,
     no_sleep: None,
@@ -285,9 +333,7 @@ async def test_rename_target_is_client_reported_root(
     )
     fake = FakeQbitFolders(qbit, "Album", [(CLIENT_NAME, 5)])
 
-    ok = await TorrentInjector().inject_matched_torrent(
-        qbit, matched, local, link_dir="tracker"
-    )
+    ok = await inject(matched, local)
 
     assert ok is True  # nosec B101
     assert fake.renamed_to == [client_root]  # nosec B101
@@ -296,6 +342,7 @@ async def test_rename_target_is_client_reported_root(
 
 
 async def test_falls_back_to_sanitized_names(
+    inject: Inject,
     cfg: MagicMock,
     qbit: QBittorrentClient,
     no_sleep: None,
@@ -307,9 +354,7 @@ async def test_falls_back_to_sanitized_names(
     the rename target."""
     qbit.client.torrents_files.side_effect = qbittorrentapi.APIConnectionError("x")
 
-    ok = await TorrentInjector().inject_matched_torrent(
-        qbit, matched, local, link_dir="tracker"
-    )
+    ok = await inject(matched, local)
 
     assert ok is True  # nosec B101
     link = tmp_path / "links" / "tracker" / "Local Album" / CLIENT_NAME
@@ -327,6 +372,7 @@ async def test_falls_back_to_sanitized_names(
 
 
 async def test_injection_fails_when_no_link_is_created(
+    inject: Inject,
     cfg: MagicMock,
     qbit: QBittorrentClient,
     no_sleep: None,
@@ -339,9 +385,7 @@ async def test_injection_fails_when_no_link_is_created(
 
     retrying = TorrentClient._perform_torrent_rename_and_verify.retry  # pyright: ignore[reportFunctionMemberAccess]
     with patch.object(retrying, "sleep", AsyncMock()):
-        ok = await TorrentInjector().inject_matched_torrent(
-            qbit, matched, local, link_dir="tracker"
-        )
+        ok = await inject(matched, local)
 
     assert ok is False  # nosec B101
     qbit.client.torrents_recheck.assert_not_called()

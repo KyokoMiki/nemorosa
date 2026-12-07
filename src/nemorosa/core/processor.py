@@ -835,23 +835,33 @@ class NemorosaCore:
 
         rename_map = generate_rename_map(matched_torrent.fdict, fdict_torrent)
 
-        final_download_dir = await self.injector.prepare_linked_download_dir(
+        # Clients that report their file paths are linked after the add, from
+        # the client's own file list (not the tracker's)
+        success = await self.injector.link_at_client_paths(
+            owning_client,
             torrent_object,
-            matched_torrent.fdict,
-            fdict_torrent,
-            matched_torrent.download_dir,
-            matched_torrent.name,
+            matched_torrent,
+            rename_map,
             torrent_api.link_dir,
         )
+        if success is None:
+            final_download_dir = await self.injector.prepare_linked_download_dir(
+                torrent_object,
+                matched_torrent.fdict,
+                fdict_torrent,
+                matched_torrent.download_dir,
+                matched_torrent.name,
+                torrent_api.link_dir,
+            )
 
-        success, _ = await owning_client.inject_torrent(
-            torrent_object,
-            final_download_dir,
-            matched_torrent.name,
-            rename_map,
-            False,
-            matched_torrent.hash,
-        )
+            success, _ = await owning_client.inject_torrent(
+                torrent_object,
+                final_download_dir,
+                matched_torrent.name,
+                rename_map,
+                False,
+                matched_torrent.hash,
+            )
         if success:
             logger.success("Torrent injected successfully")
             await owning_client.track_verification(torrent_object.infohash)

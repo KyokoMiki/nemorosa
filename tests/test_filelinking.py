@@ -9,7 +9,6 @@ from torf import Torrent
 from nemorosa.config import LinkType
 from nemorosa.filelinking import (
     create_file_links_for_torrent,
-    map_links_to_client_paths,
     sanitize_path_element,
 )
 
@@ -68,80 +67,12 @@ def test_sanitize_keeps_other_characters(name: str) -> None:
     assert sanitize_path_element(name) == name  # nosec B101
 
 
-# --- map_links_to_client_paths ---
-
-
 def _torrent(files: list[dict], name: str = "Album") -> Torrent:
     """Build a multi-file Torrent from raw info-dict file entries."""
     t = Torrent()
     t.metainfo["info"]["name"] = name
     t.metainfo["info"]["files"] = files
     return t
-
-
-def test_map_uses_client_reported_paths() -> None:
-    """Link paths come from the client, not from the torrent metadata."""
-    torrent = _torrent(
-        [
-            {"path": ["Mark\u0092s Theme.flac"], "length": 4},
-            {"path": ["CD1", "b.flac"], "length": 2},
-        ]
-    )
-    mapping = {"local a.flac": "Mark\u0092s Theme.flac", "b.flac": "CD1/b.flac"}
-    client_files = [("Album/Mark_s Theme.flac", 4), ("Album/CD1/b.flac", 2)]
-
-    result = map_links_to_client_paths(torrent, mapping, client_files)
-
-    assert result == {  # nosec B101
-        "local a.flac": "Album/Mark_s Theme.flac",
-        "b.flac": "Album/CD1/b.flac",
-    }
-
-
-def test_map_follows_client_content_layout() -> None:
-    """A client that strips the root folder gets links without it."""
-    torrent = _torrent([{"path": ["a.flac"], "length": 4}])
-
-    result = map_links_to_client_paths(torrent, {"a.flac": "a.flac"}, [("a.flac", 4)])
-
-    assert result == {"a.flac": "a.flac"}  # nosec B101
-
-
-def test_map_skips_padding_files() -> None:
-    """BEP 47 padding files are not part of the client's file list."""
-    torrent = _torrent(
-        [
-            {"path": ["a.flac"], "length": 4},
-            {"path": [".pad", "12"], "length": 12, "attr": "p"},
-            {"path": ["b.flac"], "length": 2},
-        ]
-    )
-    client_files = [("Album/a.flac", 4), ("Album/b.flac", 2)]
-
-    result = map_links_to_client_paths(torrent, {"x": "b.flac"}, client_files)
-
-    assert result == {"x": "Album/b.flac"}  # nosec B101
-
-
-@pytest.mark.parametrize(
-    "client_files",
-    [
-        [("Album/a.flac", 4)],
-        [("Album/a.flac", 4), ("Album/b.flac", 3)],
-    ],
-    ids=["count-mismatch", "size-mismatch"],
-)
-def test_map_returns_none_when_lists_do_not_align(
-    client_files: list[tuple[str, int]],
-) -> None:
-    """Refuse to guess when the client's list does not match the torrent."""
-    torrent = _torrent(
-        [{"path": ["a.flac"], "length": 4}, {"path": ["b.flac"], "length": 2}]
-    )
-
-    result = map_links_to_client_paths(torrent, {"a.flac": "a.flac"}, client_files)
-
-    assert result is None  # nosec B101
 
 
 # --- create_file_links_for_torrent with sanitize (fallback path) ---
