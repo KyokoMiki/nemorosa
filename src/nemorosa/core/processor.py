@@ -852,6 +852,7 @@ class NemorosaCore:
                 matched_torrent.download_dir,
                 matched_torrent.name,
                 torrent_api.link_dir,
+                owning_client.link_path_rules,
             )
 
             success, _ = await owning_client.inject_torrent(
