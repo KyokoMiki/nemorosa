@@ -185,6 +185,37 @@ async def test_add_without_linking_ignores_download_path(
     assert add_kwargs["save_path"] == "/downloads"  # nosec B101
 
 
+# --- Root rename outside the client-path flow ---
+
+
+@pytest.mark.parametrize(
+    "enable_linking", [False, True], ids=["no-linking", "in-place"]
+)
+async def test_in_place_rename_conflict_is_left_alone(
+    enable_linking: bool,
+    cfg: MagicMock,
+    qbit: QBittorrentClient,
+    no_sleep: None,
+    matched: Torrent,
+) -> None:
+    """A cross-seed sharing the source's data in place (non-linking mode, or
+    linking mode's in-place fallback) keeps the old no-op on a rename 409:
+    renaming the reported root could rename the source's own folder."""
+    cfg.linking.enable_linking = enable_linking
+    qbit.client.torrents_rename_folder.side_effect = qbittorrentapi.Conflict409Error(
+        "Invalid path"
+    )
+    qbit.client.torrents_files.return_value = _files(("CD1/a.flac", 5))
+
+    ok, _ = await qbit.inject_torrent(matched, "/downloads", "Local Album", {}, False)
+
+    assert ok is True  # nosec B101
+    qbit.client.torrents_rename_folder.assert_called_once_with(
+        torrent_hash=matched.infohash, old_path="Album", new_path="Local Album"
+    )
+    qbit.client.torrents_files.assert_not_called()
+
+
 # --- Injection flow ---
 
 Inject = Callable[[Torrent, ClientTorrentInfo], Awaitable[bool]]

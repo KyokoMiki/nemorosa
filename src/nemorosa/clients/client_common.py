@@ -347,6 +347,24 @@ class TorrentClient(ABC):
             new_name (str): New torrent name.
         """
 
+    async def _rename_linked_torrent(
+        self, torrent_hash: str, old_name: str, new_name: str
+    ) -> None:
+        """Rename a torrent whose root folder nemorosa created in its link dir.
+
+        Used only on the client-path linking flow, where the root folder holds
+        this torrent's links alone, so a client may fall back to renaming the
+        folder it actually reports when old_name (the raw torrent name) does not
+        match it. Never used for a torrent sharing data in place. Default: the
+        same as _rename_torrent.
+
+        Args:
+            torrent_hash: Torrent hash.
+            old_name: Old torrent name (raw, from the .torrent).
+            new_name: New torrent name.
+        """
+        await self._rename_torrent(torrent_hash, old_name, new_name)
+
     @abstractmethod
     async def _rename_file(
         self, torrent_hash: str, old_path: str, new_name: str
@@ -1094,7 +1112,14 @@ class TorrentClient(ABC):
         """
         # Rename entire torrent
         if current_name != local_torrent_name:
-            await self._rename_torrent(torrent_hash, current_name, local_torrent_name)
+            # On the client-path flow the root is a folder in nemorosa's link
+            # directory; anywhere else it may be shared data, renamed only as is
+            rename = (
+                self._rename_linked_torrent
+                if on_added is not None
+                else self._rename_torrent
+            )
+            await rename(torrent_hash, current_name, local_torrent_name)
             logger.debug(
                 "Renamed torrent from %s to %s", current_name, local_torrent_name
             )

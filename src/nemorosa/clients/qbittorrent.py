@@ -623,15 +623,34 @@ class QBittorrentClient(TorrentClient):
                 new_path=new_name,
             )
         except qbittorrentapi.Conflict409Error:
-            # old_name is the raw torrent name; libtorrent may have dropped
-            # characters from the folder it created (e.g. U+200B). Retry from
-            # the root folder qBittorrent actually reports.
-            await self._rename_reported_root(torrent_hash, old_name, new_name)
+            pass
 
-    async def _rename_reported_root(
+    async def _rename_linked_torrent(
         self, torrent_hash: str, old_name: str, new_name: str
     ) -> None:
-        """Rename the torrent's root folder as qBittorrent reports it, if any."""
+        """Rename a torrent whose root folder is nemorosa's link folder.
+
+        old_name is the raw torrent name; libtorrent may have dropped characters
+        from the folder it created (e.g. U+200B), so a 409 there is retried from
+        the root folder qBittorrent reports. Never used for a torrent that
+        shares the source's data in place (non-linking mode, or the in-place
+        fallback), where that root could be the source's own folder.
+        """
+        try:
+            await asyncify(self.client.torrents_rename)(
+                torrent_hash=torrent_hash,
+                new_torrent_name=new_name,
+            )
+            await asyncify(self.client.torrents_rename_folder)(
+                torrent_hash=torrent_hash,
+                old_path=old_name,
+                new_path=new_name,
+            )
+        except qbittorrentapi.Conflict409Error:
+            await self._rename_reported_root(torrent_hash, new_name)
+
+    async def _rename_reported_root(self, torrent_hash: str, new_name: str) -> None:
+        """Rename the root folder qBittorrent reports to new_name, if it differs."""
         try:
             files = await asyncify(self.client.torrents_files)(
                 torrent_hash=torrent_hash
@@ -640,7 +659,7 @@ class QBittorrentClient(TorrentClient):
             if len(roots) != 1 or not all("/" in f.name for f in files):
                 return
             root = roots.pop()
-            if root in (old_name, new_name):
+            if root == new_name:
                 return
             await asyncify(self.client.torrents_rename_folder)(
                 torrent_hash=torrent_hash,
