@@ -22,15 +22,15 @@ from nemorosa.filelinking import (
     ("raw", "expected"),
     [
         # Bidi marks, embeddings/overrides and isolates are dropped
-        ("Artist‎ - Album", "Artist - Album"),
-        ("a‏b", "ab"),
-        ("a‪b‮c", "abc"),
-        ("a⁦b⁩c", "abc"),
-        ("a؜b", "ab"),
+        ("Artist\u200e - Album", "Artist - Album"),
+        ("a\u200fb", "ab"),
+        ("a\u202ab\u202ec", "abc"),
+        ("a\u2066b\u2069c", "abc"),
+        ("a\u061cb", "ab"),
         # Zero-width characters, word joiner, BOM are dropped
-        ("a​b‌c‍d", "abcd"),
-        ("a⁠b⁤c", "abc"),
-        ("﻿Track.flac", "Track.flac"),
+        ("a\u200bb\u200cc\u200dd", "abcd"),
+        ("a\u2060b\u2064c", "abc"),
+        ("\ufeffTrack.flac", "Track.flac"),
         # Separators and NUL are dropped
         ("AC/DC", "ACDC"),
         ("a\\b", "ab"),
@@ -53,16 +53,16 @@ def test_sanitize_rewrites_like_libtorrent_2_1(raw: str, expected: str) -> None:
     "name",
     [
         # Soft hyphen is Cf but libtorrent keeps it
-        "Some­thing.flac",
+        "Some\u00adthing.flac",
         # U+2065 sits between the dropped ranges and is kept
-        "a⁥b",
+        "a\u2065b",
         # Ordinary non-ASCII text
         "Björk – Homogenic (1997) [FLAC]",
         "坂本龍一 - 戦場のメリークリスマス",
         # Decomposed (NFD) combining marks are left untouched, not normalized
-        "Björk - Café.flac",
+        "Bjo\u0308rk - Cafe\u0301.flac",
         # Narrow no-break space and other spaces are kept
-        "a b c",
+        "a\u202fb\u00a0c",
     ],
 )
 def test_sanitize_keeps_other_characters(name: str) -> None:
@@ -143,7 +143,7 @@ def test_create_links_sanitized_on_disk(tmp_path: Path) -> None:
     link_root = tmp_path / "links"
     torrent = _torrent(
         [{"path": ["Mark\u0092s Theme.flac"], "length": 1}],
-        name="Album‎",
+        name="Album\u200e",
     )
 
     with (
