@@ -1,6 +1,5 @@
 """Torrent injection logic for nemorosa."""
 
-import posixpath
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,8 +18,8 @@ from nemorosa.filelinking import (
     create_file_links_for_torrent,
     get_link_target_dir,
     remove_created_paths,
-    sanitize_path_element,
     sanitize_rel_path,
+    torrent_link_path,
 )
 
 # Type alias for the link function signature
@@ -119,14 +118,16 @@ class _ClientPathLinker:
                 self.local_name,
                 rules is not None,
             )
-            root = self.rename_to or str(self.torrent_object.name)
-            if self.rename_to is None and rules is not None:
-                root = sanitize_path_element(root, rules)
             torrent_files = torrent_fdict(self.torrent_object)
+            infohash = self.torrent_object.infohash
             link_paths = {
-                local: posixpath.join(
-                    root,
-                    remote if rules is None else sanitize_rel_path(remote, rules),
+                local: torrent_link_path(
+                    self.rename_to or str(self.torrent_object.name),
+                    remote,
+                    rules,
+                    infohash,
+                    # A rename target is the client's own name already
+                    sanitize_root=self.rename_to is None,
                 )
                 for local, remote in generate_link_map(
                     self.local_files, torrent_files

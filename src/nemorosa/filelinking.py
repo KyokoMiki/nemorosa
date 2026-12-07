@@ -84,9 +84,78 @@ def sanitize_path_element(name: str, rules: PathRules = LIBTORRENT_2_1_RULES) ->
     return name.translate(rules)
 
 
+# Path elements libtorrent never writes: sanitize_append_path_element() in
+# src/torrent_info.cpp (v2.0.11 and v2.1.3) skips a "." element and reverts an
+# element that is "." or ".." (or nothing) after its characters are filtered.
+# For a file name, 2.1 writes "_" instead; nemorosa refuses such a link.
+_SKIPPED_ELEMENTS = frozenset({"", ".", ".."})
+
+
 def sanitize_rel_path(rel_path: str, rules: PathRules = LIBTORRENT_2_1_RULES) -> str:
-    """Sanitize each component of a relative path (see sanitize_path_element)."""
-    return "/".join(sanitize_path_element(p, rules) for p in rel_path.split("/"))
+    """Sanitize each component of a relative path (see sanitize_path_element).
+
+    Components that end up empty, "." or ".." are dropped, as libtorrent does.
+    The result can be "" if nothing is left.
+    """
+    parts = (sanitize_path_element(p, rules) for p in rel_path.split("/"))
+    return "/".join(p for p in parts if p not in _SKIPPED_ELEMENTS)
+
+
+def sanitize_root_name(name: str, rules: PathRules, infohash: str) -> str:
+    """Sanitize a torrent's name (root folder) the way libtorrent does.
+
+    libtorrent names a torrent whose name sanitizes to nothing (or to "." or
+    "..") after its hex v1 info-hash (torrent_info.cpp, v2.0.11 and v2.1.3),
+    and an empty name "_".
+    """
+    if not name:
+        return "_"
+    clean = sanitize_path_element(name, rules)
+    return infohash if clean in _SKIPPED_ELEMENTS else clean
+
+
+def torrent_link_path(
+    root: str,
+    rel_path: str,
+    rules: PathRules | None,
+    infohash: str,
+    sanitize_root: bool = True,
+) -> str:
+    """Link path ``<root>/<rel_path>`` as a libtorrent client would name it.
+
+    Args:
+        root: The torrent's root folder name (raw unless sanitize_root is False).
+        rel_path: File path below the root; "" for a single-file torrent.
+        rules: libtorrent rules, or None to use the names as they are.
+        infohash: Hex v1 info-hash (libtorrent's name for a nameless torrent).
+        sanitize_root: Whether root still needs the rules applied.
+
+    Returns:
+        The link path, or "" if the file has no valid path left (refused).
+    """
+    if rules is not None:
+        if sanitize_root:
+            root = sanitize_root_name(root, rules, infohash)
+        if rel_path:
+            rel_path = sanitize_rel_path(rel_path, rules)
+            if not rel_path:
+                return ""
+    return posixpath.join(root, rel_path) if rel_path else root
+
+
+def safe_link_destination(dest_dir: Path, link_path: str) -> Path | None:
+    """Resolve a link path under dest_dir, or None if it would leave dest_dir.
+
+    Refuses empty and absolute paths and anything that resolves (following
+    ".." and existing symlinks) to dest_dir itself or outside it.
+    """
+    if not link_path or link_path.startswith("/") or Path(link_path).is_absolute():
+        return None
+    base = dest_dir.resolve()
+    dest = (dest_dir / link_path).resolve()
+    if dest == base or not dest.is_relative_to(base):
+        return None
+    return dest
 
 
 def _safe_stat_dev(path: Path) -> int | None:
@@ -280,9 +349,17 @@ def create_directory_links(
 
     for rel_path, new_name in file_mapping.items():
         source_path = source_dir / rel_path
-        dest_path = dest_dir / new_name
+        dest_path = safe_link_destination(dest_dir, new_name)
 
-        if source_path.exists():
+        if dest_path is None:
+            logger.error(
+                "Refusing to link %s: %r is not a path inside %s",
+                source_path,
+                new_name,
+                dest_dir,
+            )
+            results[rel_path] = False
+        elif source_path.exists():
             success = create_file_link(source_path, dest_path)
             results[rel_path] = success
         else:
@@ -364,11 +441,14 @@ def create_file_links_at_paths(
     if created is None:
         return _link_and_report(source_dir, target_dir, file_mapping, torrent_name)
 
-    candidates: set[Path] = set()
+    candidates: set[Path] = {target_dir.resolve()}
     for link_path in file_mapping.values():
-        dest = target_dir / link_path
-        candidates.add(dest)
-        candidates.update(p for p in dest.parents if p.is_relative_to(target_dir))
+        dest = safe_link_destination(target_dir, link_path)
+        if dest is not None:
+            candidates.add(dest)
+            candidates.update(
+                p for p in dest.parents if p.is_relative_to(target_dir.resolve())
+            )
     missing = {p for p in candidates if not os.path.lexists(p)}
     try:
         return _link_and_report(source_dir, target_dir, file_mapping, torrent_name)
@@ -460,14 +540,13 @@ def create_file_links_for_torrent(
             return None
 
         # Following cross-seed's structure: link_root/link_dir/<torrent name>/...
+        infohash = torrent_object.infohash
         link_paths = {
-            rel_path: posixpath.join(torrent_object.name, new_name)
+            rel_path: torrent_link_path(
+                torrent_object.name, new_name, path_rules, infohash
+            )
             for rel_path, new_name in file_mapping.items()
         }
-        if path_rules is not None:
-            link_paths = {
-                k: sanitize_rel_path(v, path_rules) for k, v in link_paths.items()
-            }
 
         return create_file_links_at_paths(
             local_download_dir / local_torrent_name,

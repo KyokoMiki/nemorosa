@@ -10,9 +10,11 @@ from nemorosa.config import LinkType
 from nemorosa.filelinking import (
     LIBTORRENT_2_0_RULES,
     LIBTORRENT_2_1_RULES,
+    create_directory_links,
     create_file_links_for_torrent,
     libtorrent_path_rules,
     sanitize_path_element,
+    sanitize_rel_path,
 )
 
 # --- sanitize_path_element (default: libtorrent 2.1 rules) ---
@@ -129,6 +131,9 @@ def _torrent(files: list[dict], name: str = "Album") -> Torrent:
     t = Torrent()
     t.metainfo["info"]["name"] = name
     t.metainfo["info"]["files"] = files
+    t.metainfo["info"]["piece length"] = 16384
+    total = sum(f["length"] for f in files)
+    t.metainfo["info"]["pieces"] = b"\x00" * 20 * max(1, -(-total // 16384))
     return t
 
 
@@ -163,3 +168,96 @@ def test_create_links_sanitized_on_disk(tmp_path: Path) -> None:
     assert result == link_root / "tracker"  # nosec B101
     linked = link_root / "tracker" / "Album" / "Mark_s Theme.flac"
     assert linked.read_bytes() == b"x"  # nosec B101
+
+
+# --- Path traversal ---
+
+
+def _link_one(
+    tmp_path: Path, torrent: Torrent, remote: str, rules: dict | None
+) -> tuple[Path | None, Path]:
+    """Link downloads/Local Album/01.flac to <remote> under links/tracker."""
+    local_dir = tmp_path / "downloads"
+    (local_dir / "Local Album").mkdir(parents=True)
+    (local_dir / "Local Album" / "01.flac").write_bytes(b"x")
+    link_root = tmp_path / "links"
+    link_root.mkdir()
+    with (
+        patch("nemorosa.filelinking.get_link_directory", return_value=link_root),
+        patch("nemorosa.filelinking.config") as mock_config,
+    ):
+        mock_config.cfg.linking.link_type = LinkType.HARDLINK
+        result = create_file_links_for_torrent(
+            torrent,
+            local_dir,
+            "Local Album",
+            {"01.flac": remote},
+            "tracker",
+            path_rules=rules,
+        )
+    return result, link_root / "tracker"
+
+
+def _files_under(root: Path) -> list[str]:
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("‎../x.flac", "x.flac"),
+        ("CD1/./‎.​./x.flac", "CD1/x.flac"),
+        ("/abs/x.flac", "abs/x.flac"),
+        ("‎..", ""),
+    ],
+)
+def test_sanitize_rel_path_drops_dot_elements(raw: str, expected: str) -> None:
+    """Elements that sanitize to "", "." or ".." are dropped, as libtorrent does."""
+    assert sanitize_rel_path(raw, LIBTORRENT_2_1_RULES) == expected  # nosec B101
+
+
+def test_dot_dot_file_name_is_refused(tmp_path: Path) -> None:
+    """A file named "‎.." has no path left once sanitized: no link."""
+    torrent = _torrent([{"path": ["‎.."], "length": 1}])
+
+    result, target = _link_one(tmp_path, torrent, "‎..", LIBTORRENT_2_1_RULES)
+
+    assert result is None  # nosec B101
+    assert _files_under(tmp_path / "links") == []  # nosec B101
+
+
+def test_invisible_only_root_becomes_infohash(tmp_path: Path) -> None:
+    """A root of only U+200E sanitizes to nothing; libtorrent names the
+    folder after the info-hash, and the link stays inside the link dir."""
+    torrent = _torrent([{"path": ["01.flac"], "length": 1}], name="‎")
+
+    result, target = _link_one(tmp_path, torrent, "01.flac", LIBTORRENT_2_1_RULES)
+
+    assert result == target  # nosec B101
+    assert _files_under(target) == [f"{torrent.infohash}/01.flac"]  # nosec B101
+
+
+@pytest.mark.parametrize("remote", ["../escaped.flac", "ABS"], ids=["dotdot", "abs"])
+def test_paths_outside_the_link_dir_are_refused(tmp_path: Path, remote: str) -> None:
+    """Without sanitizing, a path that would leave the link dir is refused."""
+    (tmp_path / "src.flac").write_bytes(b"x")
+    links = tmp_path / "links"
+    links.mkdir()
+    escaped = tmp_path / "escaped.flac"
+    if remote == "ABS":
+        remote = str(escaped)
+
+    result = create_directory_links(tmp_path, links, {"src.flac": remote})
+
+    assert result == {"src.flac": False}  # nosec B101
+    assert not escaped.exists()  # nosec B101
+
+
+def test_ordinary_path_still_links(tmp_path: Path) -> None:
+    """Ordinary nested paths are linked as before."""
+    torrent = _torrent([{"path": ["CD1", "01.flac"], "length": 1}])
+
+    result, target = _link_one(tmp_path, torrent, "CD1/01.flac", LIBTORRENT_2_1_RULES)
+
+    assert result == target  # nosec B101
+    assert _files_under(target) == ["Album/CD1/01.flac"]  # nosec B101
