@@ -5,6 +5,7 @@ allowing files to be linked instead of copied to avoid duplicate storage.
 """
 
 import errno
+import os
 import posixpath
 import shutil
 import uuid
@@ -323,6 +324,7 @@ def create_file_links_at_paths(
     target_dir: Path,
     file_mapping: dict[str, str],
     torrent_name: str,
+    created: list[Path] | None = None,
 ) -> Path | None:
     """Link files into a target directory and report the outcome.
 
@@ -332,10 +334,51 @@ def create_file_links_at_paths(
             relative to.
         file_mapping: Local relative path -> link path relative to target_dir.
         torrent_name: Name used in log messages.
+        created: If given, every link and directory this call creates is
+            appended to it (paths that already existed are not), so a failed
+            attempt can be undone with remove_created_paths.
 
     Returns:
         target_dir if at least one link was created, otherwise None.
     """
+    if created is None:
+        return _link_and_report(source_dir, target_dir, file_mapping, torrent_name)
+
+    candidates: set[Path] = set()
+    for link_path in file_mapping.values():
+        dest = target_dir / link_path
+        candidates.add(dest)
+        candidates.update(p for p in dest.parents if p.is_relative_to(target_dir))
+    missing = {p for p in candidates if not os.path.lexists(p)}
+    try:
+        return _link_and_report(source_dir, target_dir, file_mapping, torrent_name)
+    finally:
+        created.extend(p for p in missing if os.path.lexists(p))
+
+
+def remove_created_paths(paths: list[Path]) -> None:
+    """Undo a linking attempt: remove the links and directories it created.
+
+    Only meant for paths recorded by create_file_links_at_paths. Directories
+    are removed only if empty, deepest first; nothing else is touched.
+
+    Args:
+        paths: Paths recorded in create_file_links_at_paths' ``created``.
+    """
+    for path in sorted(set(paths), key=lambda p: len(p.parts), reverse=True):
+        try:
+            if path.is_dir() and not path.is_symlink():
+                path.rmdir()
+            else:
+                path.unlink()
+        except OSError as e:
+            logger.warning("Could not remove %s: %s", path, e)
+
+
+def _link_and_report(
+    source_dir: Path, target_dir: Path, file_mapping: dict[str, str], torrent_name: str
+) -> Path | None:
+    """Create the links and log how many succeeded (see create_file_links_at_paths)."""
     results = create_directory_links(source_dir, target_dir, file_mapping)
 
     successful_links = sum(1 for success in results.values() if success)

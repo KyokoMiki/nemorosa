@@ -21,7 +21,13 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 from asyncer import asyncify
-from tenacity import before_sleep_log, retry, stop_after_attempt, wait_fixed
+from tenacity import (
+    before_sleep_log,
+    retry,
+    retry_if_not_exception_type,
+    stop_after_attempt,
+    wait_fixed,
+)
 from torf import Torrent
 
 from nemorosa import config, filecompare, logger
@@ -117,6 +123,10 @@ class TorrentState(StrEnum):
 
 class TorrentConflictError(Exception):
     """Exception raised when torrent cannot coexist with local torrent."""
+
+
+class InjectionAbortedError(Exception):
+    """Raised by an inject_torrent on_added hook to fail without retrying."""
 
 
 class ClientTorrentFile(msgspec.Struct):
@@ -222,6 +232,14 @@ class TorrentClient(ABC):
             torrent's save path, or None if unavailable.
         """
         return None
+
+    async def remove_torrent(self, torrent_hash: str) -> None:
+        """Remove a torrent from the client, keeping its data on disk.
+
+        Args:
+            torrent_hash: Hash of the torrent to remove.
+        """
+        await self._remove_torrent(torrent_hash)
 
     # region Abstract Public
 
@@ -950,8 +968,9 @@ class TorrentClient(ABC):
                 Used for duplicate_categories feature.
             on_added: Optional coroutine called with the torrent hash once the
                 torrent is added (stopped) and renamed, before verification.
-                It may run again if the rename/verify step is retried. An
-                exception from it fails the injection.
+                It may run again if the rename/verify step is retried, except
+                after it raises InjectionAbortedError. An exception from it
+                fails the injection.
 
         Returns:
             tuple[bool, bool]: (success, verified) where:
@@ -1030,6 +1049,7 @@ class TorrentClient(ABC):
             return False, False
 
     @retry(
+        retry=retry_if_not_exception_type(InjectionAbortedError),
         stop=stop_after_attempt(8),
         wait=wait_fixed(2),
         before_sleep=before_sleep_log(logging.getLogger("nemorosa"), logging.DEBUG),

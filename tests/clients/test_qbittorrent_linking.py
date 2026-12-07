@@ -15,11 +15,8 @@ import pytest
 import qbittorrentapi
 from torf import Torrent
 
-from nemorosa.clients.client_common import (
-    ClientTorrentFile,
-    ClientTorrentInfo,
-    TorrentClient,
-)
+from nemorosa import filelinking
+from nemorosa.clients.client_common import ClientTorrentFile, ClientTorrentInfo
 from nemorosa.clients.qbittorrent import QBittorrentClient
 from nemorosa.config import LinkType
 from nemorosa.core.injector import TorrentInjector
@@ -378,14 +375,76 @@ async def test_injection_fails_when_no_link_is_created(
     no_sleep: None,
     local: ClientTorrentInfo,
     matched: Torrent,
+    tmp_path: Path,
 ) -> None:
-    """No links at all fails the injection instead of rechecking nothing."""
+    """No links at all fails at once (no retries), removes the torrent with its
+    data kept, and leaves no directories behind."""
     FakeQbitFolders(qbit, "Album", [(CLIENT_NAME, 5)])
     (Path(local.download_dir) / "Local Album" / "01 Theme.flac").unlink()
 
-    retrying = TorrentClient._perform_torrent_rename_and_verify.retry  # pyright: ignore[reportFunctionMemberAccess]
-    with patch.object(retrying, "sleep", AsyncMock()):
-        ok = await inject(matched, local)
+    ok = await inject(matched, local)
 
     assert ok is False  # nosec B101
+    qbit.client.torrents_files.assert_called_once()
     qbit.client.torrents_recheck.assert_not_called()
+    qbit.client.torrents_delete.assert_called_once_with(
+        torrent_hashes=matched.infohash, delete_files=False
+    )
+    assert _all_paths(tmp_path / "links") == []  # nosec B101
+
+
+async def test_failed_attempt_removes_only_its_own_links(
+    inject: Inject,
+    cfg: MagicMock,
+    qbit: QBittorrentClient,
+    no_sleep: None,
+    tmp_path: Path,
+) -> None:
+    """Linking that breaks midway removes the links it made and nothing else."""
+    album = tmp_path / "downloads" / "Local Album"
+    album.mkdir(parents=True)
+    names = ["01.flac", "02.flac", "03.flac"]
+    for i, name in enumerate(names):
+        (album / name).write_bytes(b"x" * (i + 1))
+    local = ClientTorrentInfo(
+        hash="local",
+        name="Local Album",
+        files=[
+            ClientTorrentFile(name=f"Local Album/{n}", size=i + 1, progress=1.0)
+            for i, n in enumerate(names)
+        ],
+        download_dir=str(tmp_path / "downloads"),
+    )
+    torrent = Torrent(trackers=["https://tracker.example/announce"])
+    torrent.metainfo["info"]["name"] = "Album"
+    torrent.metainfo["info"]["files"] = [
+        {"path": [n], "length": i + 1} for i, n in enumerate(names)
+    ]
+    torrent.metainfo["info"]["piece length"] = 16384
+    torrent.metainfo["info"]["pieces"] = b"\x00" * 20
+    FakeQbitFolders(qbit, "Album", [(n, i + 1) for i, n in enumerate(names)])
+    # Already there before this attempt: one of the link paths, and a neighbour
+    linked_dir = tmp_path / "links" / "tracker" / "Local Album"
+    linked_dir.mkdir(parents=True)
+    (linked_dir / "01.flac").write_bytes(b"older")
+    (linked_dir / "unrelated.txt").write_bytes(b"keep")
+
+    real_create_file_link = filelinking.create_file_link
+
+    def create_file_link(source: Path, dest: Path) -> bool:
+        if dest.name == "03.flac":
+            raise RuntimeError("disk went away")
+        return real_create_file_link(source, dest)
+
+    with patch.object(filelinking, "create_file_link", create_file_link):
+        ok = await inject(torrent, local)
+
+    assert ok is False  # nosec B101
+    qbit.client.torrents_delete.assert_called_once_with(
+        torrent_hashes=torrent.infohash, delete_files=False
+    )
+    qbit.client.torrents_recheck.assert_not_called()
+    assert not (linked_dir / "02.flac").exists()  # nosec B101
+    assert (linked_dir / "01.flac").read_bytes() == b"older"  # nosec B101
+    assert (linked_dir / "unrelated.txt").read_bytes() == b"keep"  # nosec B101
+    assert (album / "02.flac").read_bytes() == b"xx"  # nosec B101

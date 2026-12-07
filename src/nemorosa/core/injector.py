@@ -2,6 +2,7 @@
 
 import posixpath
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -10,11 +11,13 @@ from torf import Torrent
 
 from nemorosa import config, logger
 from nemorosa.clients import ClientTorrentInfo, TorrentClient
+from nemorosa.clients.client_common import InjectionAbortedError
 from nemorosa.filecompare import generate_link_map, generate_rename_map
 from nemorosa.filelinking import (
     create_file_links_at_paths,
     create_file_links_for_torrent,
     get_link_target_dir,
+    remove_created_paths,
     sanitize_path_element,
     sanitize_rel_path,
 )
@@ -48,6 +51,81 @@ def _client_source_root(info: ClientTorrentInfo) -> tuple[str, dict[str, int], s
         fdict = {posixpath.relpath(f.name, root): f.size for f in info.files}
         return root, fdict, root
     return info.name, info.fdict, sanitize_path_element(info.name)
+
+
+@dataclass
+class _ClientPathLinker:
+    """One attempt at linking a just-added torrent at the client's file paths.
+
+    ``on_added`` is the inject_torrent hook; it records what it created so a
+    failed attempt can be undone.
+    """
+
+    torrent_client: TorrentClient
+    torrent_object: Torrent
+    local_name: str
+    local_fdict: dict[str, int]
+    source_dir: Path
+    target_dir: Path
+    rename_to: str
+    created: list[Path] = field(default_factory=list)
+    torrent_hash: str | None = None
+    failure: str | None = None
+
+    async def on_added(self, torrent_hash: str) -> None:
+        """Link the files; turn any failure into InjectionAbortedError."""
+        self.torrent_hash = torrent_hash
+        try:
+            await self._create_links(torrent_hash)
+        except Exception as e:
+            self.failure = str(e)
+            raise InjectionAbortedError(self.failure) from e
+
+    async def _create_links(self, torrent_hash: str) -> None:
+        client_files = await self.torrent_client.get_client_file_paths(torrent_hash)
+        if client_files:
+            # Both the matching and the link paths use the client's list
+            link_paths = generate_link_map(self.local_fdict, dict(client_files))
+        else:
+            sanitize = self.torrent_client.should_sanitize_link_paths
+            logger.warning(
+                "Could not read the client's file list for %s; "
+                "linking at the torrent's own paths (sanitize_paths=%s)",
+                self.local_name,
+                sanitize,
+            )
+            torrent_files = torrent_fdict(self.torrent_object)
+            link_paths = {
+                local: posixpath.join(
+                    self.rename_to, sanitize_rel_path(remote) if sanitize else remote
+                )
+                for local, remote in generate_link_map(
+                    self.local_fdict, torrent_files
+                ).items()
+            }
+        if not link_paths:
+            raise RuntimeError("no local file matches the torrent's files")
+        linked = await asyncify(create_file_links_at_paths)(
+            self.source_dir, self.target_dir, link_paths, self.local_name, self.created
+        )
+        if linked is None:
+            raise RuntimeError("no file link could be created")
+
+    async def undo(self) -> None:
+        """Remove the torrent (data kept) and the paths this attempt created."""
+        logger.error(
+            "Linking failed for %s (%s); removing the torrent from the client "
+            "(data kept) and the %s paths this attempt created",
+            self.local_name,
+            self.failure,
+            len(self.created),
+        )
+        if self.torrent_hash is not None:
+            try:
+                await self.torrent_client.remove_torrent(self.torrent_hash)
+            except Exception as e:
+                logger.error("Failed to remove torrent %s: %s", self.torrent_hash, e)
+        await asyncify(remove_created_paths)(self.created)
 
 
 class TorrentInjector:
@@ -186,7 +264,9 @@ class TorrentInjector:
         (libtorrent's filename sanitization differs between versions, and the
         content layout setting can drop or add the root folder). If the file
         list cannot be read, links fall back to the torrent's own paths under
-        the rename target, sanitized per ``sanitize_paths``.
+        the rename target, sanitized per ``sanitize_paths``. If no link can be
+        made, the torrent is removed again (data kept) along with any links
+        and directories this attempt created.
 
         Args:
             torrent_client: Client to inject into.
@@ -214,35 +294,16 @@ class TorrentInjector:
         if target_dir is None:
             return None
 
-        source_dir = download_dir / source_root
         local_name = local_torrent_info.name
-        sanitize = torrent_client.should_sanitize_link_paths
-
-        async def link_files(torrent_hash: str) -> None:
-            client_files = await torrent_client.get_client_file_paths(torrent_hash)
-            if client_files:
-                # Both the matching and the link paths use the client's list
-                link_paths = generate_link_map(local_fdict, dict(client_files))
-            else:
-                logger.warning(
-                    "Could not read the client's file list for %s; "
-                    "linking at the torrent's own paths (sanitize_paths=%s)",
-                    local_name,
-                    sanitize,
-                )
-                link_paths = {
-                    local: posixpath.join(
-                        rename_to, sanitize_rel_path(remote) if sanitize else remote
-                    )
-                    for local, remote in generate_link_map(
-                        local_fdict, torrent_fdict(torrent_object)
-                    ).items()
-                }
-            linked = await asyncify(create_file_links_at_paths)(
-                source_dir, target_dir, link_paths, local_name
-            )
-            if linked is None:
-                raise RuntimeError(f"Failed to create file links for {local_name}")
+        linker = _ClientPathLinker(
+            torrent_client=torrent_client,
+            torrent_object=torrent_object,
+            local_name=local_name,
+            local_fdict=local_fdict,
+            source_dir=download_dir / source_root,
+            target_dir=target_dir,
+            rename_to=rename_to,
+        )
 
         logger.debug("Attempting to inject torrent: %s", local_name)
         logger.debug("Download directory: %s", target_dir)
@@ -257,6 +318,8 @@ class TorrentInjector:
             rename_map,
             False,
             local_torrent_info.hash,
-            on_added=link_files,
+            on_added=linker.on_added,
         )
+        if not success and linker.failure is not None:
+            await linker.undo()
         return success
