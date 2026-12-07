@@ -24,24 +24,26 @@ from nemorosa.filelinking import (
 LinkFn = Callable[[Torrent, Path, str, dict[str, Any], str, bool], Path | None]
 
 
-def _client_source_root(info: ClientTorrentInfo) -> tuple[str, dict[str, int]]:
-    """Root folder of a local torrent as the client reports its files.
+def _client_source_root(info: ClientTorrentInfo) -> tuple[str, dict[str, int], str]:
+    """Where a local torrent's files are, as the client reports them.
 
-    A torrent's name can carry characters (e.g. U+200B) that libtorrent dropped
-    from the on-disk paths. When every reported file sits under the sanitized
-    name, that is the real folder.
+    The client's file list (torrents/files for qBittorrent) carries the on-disk
+    root folder, which can differ from the torrent's name: libtorrent drops
+    characters such as U+200B when it parses a torrent, and a name can have been
+    changed since. When every reported file sits under one top-level folder,
+    that folder is used as is. Only when the client reports no such folder is
+    the name run through the libtorrent 2.1 rules for the rename target.
 
     Returns:
-        (root folder name, file dictionary relative to that root).
+        (source root folder, file dictionary relative to it, rename target for
+        the cross-seed's root folder).
     """
-    clean = sanitize_path_element(info.name)
-    if (
-        clean != info.name
-        and info.files
-        and all(f.name.startswith(f"{clean}/") for f in info.files)
-    ):
-        return clean, {posixpath.relpath(f.name, clean): f.size for f in info.files}
-    return info.name, info.fdict
+    roots = {f.name.split("/", 1)[0] for f in info.files if "/" in f.name}
+    if len(roots) == 1 and all("/" in f.name for f in info.files):
+        root = roots.pop()
+        fdict = {posixpath.relpath(f.name, root): f.size for f in info.files}
+        return root, fdict, root
+    return info.name, info.fdict, sanitize_path_element(info.name)
 
 
 class TorrentInjector:
@@ -136,7 +138,9 @@ class TorrentInjector:
             config.cfg.linking.enable_linking
             and torrent_client.supports_client_file_paths
         ):
-            source_root, local_fdict = _client_source_root(local_torrent_info)
+            source_root, local_fdict, rename_to = _client_source_root(
+                local_torrent_info
+            )
             target_dir = await asyncify(get_link_target_dir)(
                 Path(local_torrent_info.download_dir), source_root, link_dir
             )
@@ -149,6 +153,7 @@ class TorrentInjector:
                     generate_link_map(local_fdict, matched_fdict),
                     rename_map,
                     target_dir,
+                    rename_to,
                 )
 
         final_download_dir = await self.prepare_linked_download_dir(
@@ -184,6 +189,7 @@ class TorrentInjector:
         file_mapping: dict[str, str],
         rename_map: dict[str, str],
         target_dir: Path,
+        rename_to: str,
     ) -> bool:
         """Inject stopped, rename, then link files at the paths the client reports.
 
@@ -202,17 +208,14 @@ class TorrentInjector:
             file_mapping: Local relative path -> torrent relative path.
             rename_map: File rename mapping.
             target_dir: Save path for the injected torrent (link_root/link_dir).
+            rename_to: Root folder name for the cross-seed: the source's folder
+                as the client reports it. libtorrent does not sanitize renames,
+                so a raw torrent name here could put invisible characters back.
 
         Returns:
             True if injection was successful, False otherwise.
         """
         local_name = local_torrent_info.name
-        # Rename the cross-seed's root to the source's name with libtorrent's
-        # sanitization applied (what the client has on disk). libtorrent
-        # sanitizes names when it parses a torrent but not when it renames, so
-        # renaming to a raw name (e.g. one with U+200B) would put the invisible
-        # characters back into the path.
-        rename_to = sanitize_path_element(local_name)
         sanitize = torrent_client.should_sanitize_link_paths
 
         async def link_files(torrent_hash: str) -> None:

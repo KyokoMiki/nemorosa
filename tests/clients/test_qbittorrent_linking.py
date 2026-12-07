@@ -260,6 +260,41 @@ async def test_rename_target_is_sanitized_source_root(
     assert not [p for p in every_path if "\u200b" in p]  # nosec B101
 
 
+async def test_rename_target_is_client_reported_root(
+    cfg: MagicMock,
+    qbit: QBittorrentClient,
+    no_sleep: None,
+    matched: Torrent,
+    tmp_path: Path,
+) -> None:
+    """The rename target is the source's folder exactly as the client reports
+    it, even where the libtorrent 2.1 rules would give something else."""
+    raw_name = "Album\u200b (Deluxe)"
+    # Not what the 2.1 rules give ("Album (Deluxe)"): e.g. renamed by the user
+    client_root = "Album \u00ad(Deluxe Edition)"
+    (tmp_path / "links").mkdir()
+    (tmp_path / "downloads" / client_root).mkdir(parents=True)
+    (tmp_path / "downloads" / client_root / "01 Theme.flac").write_bytes(b"audio")
+    local = ClientTorrentInfo(
+        hash="local",
+        name=raw_name,
+        files=[
+            ClientTorrentFile(name=f"{client_root}/01 Theme.flac", size=5, progress=1.0)
+        ],
+        download_dir=str(tmp_path / "downloads"),
+    )
+    fake = FakeQbitFolders(qbit, "Album", [(CLIENT_NAME, 5)])
+
+    ok = await TorrentInjector().inject_matched_torrent(
+        qbit, matched, local, link_dir="tracker"
+    )
+
+    assert ok is True  # nosec B101
+    assert fake.renamed_to == [client_root]  # nosec B101
+    link = tmp_path / "links" / "tracker" / client_root / CLIENT_NAME
+    assert link.read_bytes() == b"audio"  # nosec B101
+
+
 async def test_falls_back_to_sanitized_names(
     cfg: MagicMock,
     qbit: QBittorrentClient,
