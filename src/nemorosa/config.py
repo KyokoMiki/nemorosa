@@ -149,10 +149,11 @@ class DownloaderConfig(msgspec.Struct):
     def effective_sanitize_paths(self) -> bool:
         """Whether to sanitize link-path elements to match the client's on-disk names.
 
-        libtorrent-based clients (qBittorrent, Deluge) strip Unicode control/format
-        characters (e.g. U+200E LEFT-TO-RIGHT MARK) from filenames when writing to
-        disk, so a link built from the raw torrent name won't match where the client
-        looks. Defaults per client engine; ``sanitize_paths`` overrides when set.
+        libtorrent-based clients (qBittorrent, Deluge) drop invisible/bidi
+        characters (e.g. U+200E LEFT-TO-RIGHT MARK) and replace control characters
+        with "_" in filenames, so a link built from the raw torrent name won't match
+        where the client looks. Used when the client's own file paths are not
+        available. Defaults per client engine; ``sanitize_paths`` overrides when set.
         """
         if self.sanitize_paths is not None:
             return self.sanitize_paths
@@ -434,11 +435,13 @@ downloader:
     # Example: original category "Music" -> injected to "Music.nemorosa"
     duplicate_categories: false
     # Whether to sanitize link-path names to match how the client writes files.
-    # libtorrent-based clients (qBittorrent, Deluge) strip Unicode control/format
-    # characters (e.g. U+200E) from filenames on disk, so a link built from the raw
-    # torrent name won't match and the injected torrent stalls at 0%. Leave unset to
-    # default per client (qBittorrent/Deluge = true, Transmission/rTorrent = false);
-    # set explicitly to override. Only affects linking mode.
+    # libtorrent-based clients (qBittorrent, Deluge) drop invisible characters
+    # (e.g. U+200E) and replace control characters with "_" in filenames, so a link
+    # built from the raw torrent name won't match and the injected torrent stalls
+    # at 0%. qBittorrent normally reports its exact file paths and only falls back
+    # to this. Leave unset to default per client (qBittorrent/Deluge = true,
+    # Transmission/rTorrent = false); set explicitly to override. Only affects
+    # linking mode.
     # sanitize_paths: true
 
 target_site:
