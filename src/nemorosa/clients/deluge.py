@@ -122,8 +122,10 @@ class DelugeClient(TorrentClient):
         # Connect to Deluge daemon
         self.client.connect()
 
-        # Filename rules for the sanitize_paths fallback follow the daemon's
-        # libtorrent; the 2.0 rules unless it reports 2.1 or later
+        # sanitize_paths rules follow the daemon's libtorrent: 2.1 or later
+        # gets the 2.1 rules. Anything else, including an unknown version or a
+        # failed call, gets the 2.0 rules by design, because most Deluge
+        # builds ship libtorrent 2.0.
         try:
             lt_version = self.client.call("core.get_libtorrent_version")
         except Exception as e:
