@@ -34,28 +34,46 @@ def torrent_fdict(torrent: Torrent) -> dict[str, int]:
     return {"/".join(f.parts[1:]): f.size for f in torrent.files}
 
 
-def _client_source_root(
-    info: ClientTorrentInfo, rules: PathRules
-) -> tuple[str, dict[str, int], str]:
-    """Where a local torrent's files are, as the client reports them.
+def _torrent_rel_files(torrent: Torrent) -> list[tuple[str, int]]:
+    """(path below the root folder, size) of a multi-file torrent's files.
 
-    The client's file list (torrents/files for qBittorrent) carries the on-disk
-    root folder, which can differ from the torrent's name: libtorrent drops
-    characters such as U+200B when it parses a torrent, and a name can have been
-    changed since. When every reported file sits under one top-level folder,
-    that folder is used as is. Only when the client reports no such folder is
-    the name run through the client's libtorrent rules for the rename target.
+    BEP 47 padding files are left out, as clients do not list them.
+    """
+    info = torrent.metainfo["info"]
+    return [
+        ("/".join(f["path"]), f["length"])
+        for f in info.get("files", [])
+        if "p" not in f.get("attr", "")
+    ]
+
+
+async def _source_root(client: TorrentClient, info: ClientTorrentInfo) -> str | None:
+    """The source torrent's root folder exactly as the client reports it.
+
+    A top-level folder shared by every reported file is the root only if
+    stripping it leaves exactly the .torrent's own relative paths (as the
+    client names them: count, sorted paths and sizes). Otherwise, e.g. a
+    source added with "No subfolder" whose only folder is CD1/, there is no
+    root, and the cross-seed's root must not be renamed.
 
     Returns:
-        (source root folder, file dictionary relative to it, rename target for
-        the cross-seed's root folder).
+        The client-reported root folder, or None if there is none (or the
+        source's .torrent cannot be read to verify it).
     """
-    roots = {f.name.split("/", 1)[0] for f in info.files if "/" in f.name}
-    if len(roots) == 1 and all("/" in f.name for f in info.files):
-        root = roots.pop()
-        fdict = {posixpath.relpath(f.name, root): f.size for f in info.files}
-        return root, fdict, root
-    return info.name, info.fdict, sanitize_path_element(info.name, rules)
+    names = [f.name for f in info.files]
+    tops = {n.split("/", 1)[0] for n in names}
+    if len(tops) != 1 or not all("/" in n for n in names):
+        return None
+    source = await client.get_torrent_object(info.hash)
+    if source is None:
+        return None
+    rules = client.libtorrent_path_rules
+    expected = sorted(
+        (sanitize_rel_path(path, rules), size)
+        for path, size in _torrent_rel_files(source)
+    )
+    stripped = sorted((f.name.split("/", 1)[1], f.size) for f in info.files)
+    return tops.pop() if stripped == expected else None
 
 
 @dataclass
@@ -69,10 +87,12 @@ class _ClientPathLinker:
     torrent_client: TorrentClient
     torrent_object: Torrent
     local_name: str
-    local_fdict: dict[str, int]
+    # Local files as the client reports them, relative to source_dir
+    local_files: dict[str, int]
     source_dir: Path
     target_dir: Path
-    rename_to: str
+    # Cross-seed's root folder after the rename, or None if not renamed
+    rename_to: str | None
     created: list[Path] = field(default_factory=list)
     torrent_hash: str | None = None
     failure: str | None = None
@@ -90,7 +110,7 @@ class _ClientPathLinker:
         client_files = await self.torrent_client.get_client_file_paths(torrent_hash)
         if client_files:
             # Both the matching and the link paths use the client's list
-            link_paths = generate_link_map(self.local_fdict, dict(client_files))
+            link_paths = generate_link_map(self.local_files, dict(client_files))
         else:
             rules = self.torrent_client.link_path_rules
             logger.warning(
@@ -99,14 +119,17 @@ class _ClientPathLinker:
                 self.local_name,
                 rules is not None,
             )
+            root = self.rename_to or str(self.torrent_object.name)
+            if self.rename_to is None and rules is not None:
+                root = sanitize_path_element(root, rules)
             torrent_files = torrent_fdict(self.torrent_object)
             link_paths = {
                 local: posixpath.join(
-                    self.rename_to,
+                    root,
                     remote if rules is None else sanitize_rel_path(remote, rules),
                 )
                 for local, remote in generate_link_map(
-                    self.local_fdict, torrent_files
+                    self.local_files, torrent_files
                 ).items()
             }
         if not link_paths:
@@ -293,12 +316,15 @@ class TorrentInjector:
         ):
             return None
 
-        source_root, local_fdict, rename_to = _client_source_root(
-            local_torrent_info, torrent_client.libtorrent_path_rules
-        )
+        # The source's files exactly as the client reports them, relative to
+        # its save path; no name is derived from the torrent's own metadata
+        local_files = {f.name: f.size for f in local_torrent_info.files}
+        if not local_files:
+            return None
+        rename_to = await _source_root(torrent_client, local_torrent_info)
         download_dir = Path(local_torrent_info.download_dir)
         target_dir = await asyncify(get_link_target_dir)(
-            download_dir, source_root, link_dir
+            download_dir, rename_to or next(iter(local_files)), link_dir
         )
         if target_dir is None:
             return None
@@ -308,8 +334,8 @@ class TorrentInjector:
             torrent_client=torrent_client,
             torrent_object=torrent_object,
             local_name=local_name,
-            local_fdict=local_fdict,
-            source_dir=download_dir / source_root,
+            local_files=local_files,
+            source_dir=download_dir,
             target_dir=target_dir,
             rename_to=rename_to,
         )
@@ -319,11 +345,12 @@ class TorrentInjector:
         logger.debug("Rename map: %s", rename_map)
 
         # The files only appear after the add, so the client must check them:
-        # never add with skip-checking, even for a hash match.
+        # never add with skip-checking, even for a hash match. Without a
+        # source root, keep the cross-seed's own name (no rename).
         success, _ = await torrent_client.inject_torrent(
             torrent_object,
             str(target_dir),
-            rename_to,
+            rename_to or str(torrent_object.name),
             rename_map,
             False,
             local_torrent_info.hash,

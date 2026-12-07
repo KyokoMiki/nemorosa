@@ -40,6 +40,24 @@ def _files(*entries: tuple[str, int]) -> qbittorrentapi.TorrentFilesList:
     )
 
 
+def _make_torrent(name: str, files: list[tuple[str, int]]) -> Torrent:
+    """A multi-file torrent with the given raw names (piece hashes are dummies)."""
+    t = Torrent(trackers=["https://tracker.example/announce"])
+    t.metainfo["info"]["name"] = name
+    t.metainfo["info"]["files"] = [
+        {"path": path.split("/"), "length": size} for path, size in files
+    ]
+    t.metainfo["info"]["piece length"] = 16384
+    pieces = -(-sum(size for _, size in files) // 16384)
+    t.metainfo["info"]["pieces"] = b"\x00" * 20 * pieces
+    return t
+
+
+def _export_source(qbit: QBittorrentClient, name: str, files: list) -> None:
+    """Let qBittorrent export the source torrent's .torrent (torrents/export)."""
+    qbit.client.torrents_export.return_value = _make_torrent(name, files).dump()
+
+
 @pytest.fixture
 def cfg(tmp_path: Path):
     """Global config with linking enabled (hard links into tmp_path/links)."""
@@ -76,8 +94,9 @@ def no_sleep():
 
 
 @pytest.fixture
-def local(tmp_path: Path) -> ClientTorrentInfo:
+def local(tmp_path: Path, qbit: QBittorrentClient) -> ClientTorrentInfo:
     """A completed local torrent whose single file is named differently."""
+    _export_source(qbit, "Local Album", [("01 Theme.flac", 5)])
     (tmp_path / "links").mkdir()
     album = tmp_path / "downloads" / "Local Album"
     album.mkdir(parents=True)
@@ -95,12 +114,7 @@ def local(tmp_path: Path) -> ClientTorrentInfo:
 @pytest.fixture
 def matched() -> Torrent:
     """The cross-seed: its metadata names the file with a C1 control."""
-    t = Torrent(trackers=["https://tracker.example/announce"])
-    t.metainfo["info"]["name"] = "Album"
-    t.metainfo["info"]["files"] = [{"path": [RAW_NAME], "length": 5}]
-    t.metainfo["info"]["piece length"] = 16384
-    t.metainfo["info"]["pieces"] = b"\x00" * 20
-    return t
+    return _make_torrent("Album", [(RAW_NAME, 5)])
 
 
 # --- get_client_file_paths ---
@@ -307,6 +321,7 @@ async def test_rename_target_is_sanitized_source_root(
         ],
         download_dir=str(tmp_path / "downloads"),
     )
+    _export_source(qbit, raw_name, [("01 Theme.flac", 5)])
     fake = FakeQbitFolders(qbit, "Album", [(CLIENT_NAME, 5)])
 
     ok = await inject(matched, local)
@@ -348,6 +363,7 @@ async def test_rename_target_is_client_reported_root(
         ],
         download_dir=str(tmp_path / "downloads"),
     )
+    _export_source(qbit, raw_name, [("01 Theme.flac", 5)])
     fake = FakeQbitFolders(qbit, "Album", [(CLIENT_NAME, 5)])
 
     ok = await inject(matched, local)
@@ -378,6 +394,43 @@ async def test_rename_starts_from_the_client_reported_root(
     assert fake.renamed_to == ["Local Album"]  # nosec B101
     link = tmp_path / "links" / "tracker" / "Local Album" / CLIENT_NAME
     assert link.read_bytes() == b"audio"  # nosec B101
+
+
+async def test_no_rename_when_source_has_no_root(
+    inject: Inject,
+    cfg: MagicMock,
+    qbit: QBittorrentClient,
+    no_sleep: None,
+    matched: Torrent,
+    tmp_path: Path,
+) -> None:
+    """A source added with "No subfolder" whose only folder is CD1/: CD1 is
+    not a root, so the cross-seed keeps its root and the links follow the
+    cross-seed's reported paths."""
+    (tmp_path / "links").mkdir()
+    (tmp_path / "downloads" / "CD1").mkdir(parents=True)
+    (tmp_path / "downloads" / "CD1" / "01 Theme.flac").write_bytes(b"audio")
+    local = ClientTorrentInfo(
+        hash="local",
+        name="Album",
+        files=[ClientTorrentFile(name="CD1/01 Theme.flac", size=5, progress=1.0)],
+        download_dir=str(tmp_path / "downloads"),
+    )
+    _export_source(qbit, "Album", [("CD1/01 Theme.flac", 5)])
+    fake = FakeQbitFolders(qbit, "Album", [(CLIENT_NAME, 5)])
+
+    ok = await inject(matched, local)
+
+    assert ok is True  # nosec B101
+    assert fake.renamed_to == []  # nosec B101
+    qbit.client.torrents_rename.assert_not_called()
+    target = tmp_path / "links" / "tracker"
+    on_disk = [str(p.relative_to(target)) for p in target.rglob("*") if p.is_file()]
+    reported = [f.name for f in fake.torrents_files(matched.infohash)]
+    assert on_disk == reported == [f"Album/{CLIENT_NAME}"]  # nosec B101
+    assert (target / reported[0]).samefile(  # nosec B101
+        tmp_path / "downloads" / "CD1" / "01 Theme.flac"
+    )
 
 
 async def test_falls_back_to_sanitized_names(
@@ -464,6 +517,7 @@ async def test_failed_attempt_removes_only_its_own_links(
     ]
     torrent.metainfo["info"]["piece length"] = 16384
     torrent.metainfo["info"]["pieces"] = b"\x00" * 20
+    _export_source(qbit, "Local Album", [(n, i + 1) for i, n in enumerate(names)])
     FakeQbitFolders(qbit, "Album", [(n, i + 1) for i, n in enumerate(names)])
     # Already there before this attempt: one of the link paths, and a neighbour
     linked_dir = tmp_path / "links" / "tracker" / "Local Album"
