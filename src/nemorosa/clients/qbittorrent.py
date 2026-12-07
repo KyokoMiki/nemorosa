@@ -546,6 +546,15 @@ class QBittorrentClient(TorrentClient):
                 tags=tags,
                 use_auto_torrent_management=use_auto_tmm,
                 is_skip_checking=hash_match,
+                # The data is already at save_path: never let qBittorrent look
+                # in its incomplete/temp download path instead ("Keep incomplete
+                # torrents in" applies to the recheck of a stopped cross-seed)
+                use_download_path=False,
+                # Linking puts files under the torrent's root folder; pin the
+                # layout so the server's default can't add or drop it
+                content_layout=(
+                    "Original" if config.cfg.linking.enable_linking else None
+                ),
             )
         except qbittorrentapi.Conflict409Error as e:
             # qBittorrent 5.2+ returns HTTP 409 when the torrent already exists

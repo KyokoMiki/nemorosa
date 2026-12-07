@@ -153,6 +153,24 @@ async def test_file_paths_none_on_api_error(qbit: QBittorrentClient) -> None:
     qbit.client.torrents_files.assert_called_once()
 
 
+# --- torrents/add arguments ---
+
+
+async def test_add_without_linking_ignores_download_path(
+    cfg: MagicMock, qbit: QBittorrentClient, matched: Torrent
+) -> None:
+    """The non-linking add also points qBittorrent at save_path only, and
+    leaves the content layout to the server (data is laid out as it was)."""
+    cfg.linking.enable_linking = False
+
+    await qbit._add_torrent(matched.dump(), "/downloads", hash_match=False)
+
+    add_kwargs = qbit.client.torrents_add.call_args.kwargs
+    assert add_kwargs["use_download_path"] is False  # nosec B101
+    assert add_kwargs["content_layout"] is None  # nosec B101
+    assert add_kwargs["save_path"] == "/downloads"  # nosec B101
+
+
 # --- Injection flow ---
 
 Inject = Callable[[Torrent, ClientTorrentInfo], Awaitable[bool]]
@@ -259,6 +277,8 @@ async def test_links_at_client_reported_names(
     add_kwargs = qbit.client.torrents_add.call_args.kwargs
     assert add_kwargs["is_paused"] is True  # nosec B101
     assert add_kwargs["is_skip_checking"] is False  # nosec B101
+    assert add_kwargs["use_download_path"] is False  # nosec B101
+    assert add_kwargs["content_layout"] == "Original"  # nosec B101
     assert add_kwargs["save_path"] == str(tmp_path / "links" / "tracker")  # nosec B101
     qbit.client.torrents_files.assert_called_once_with(torrent_hash=matched.infohash)
     qbit.client.torrents_resume.assert_not_called()
