@@ -458,15 +458,15 @@ How nemorosa names link paths for clients that cannot report their own file path
 
 libtorrent-based clients (qBittorrent, Deluge) rewrite some characters in file and folder names when they read a torrent: invisible or bidi formatting characters such as U+200E (LEFT-TO-RIGHT MARK) are dropped, and control characters are replaced with `_` (for example, a file name containing the C1 control character U+0092 between `Mark` and `s Theme.flac` is saved as `Mark_s Theme.flac`). If the link nemorosa creates is named differently from the file the client looks for, the client finds nothing and the torrent stays stuck at 0%.
 
-**qBittorrent does not use this option** (unless its file list cannot be read). nemorosa adds the torrent stopped, renames its root folder to the source torrent's folder name as it is on disk (with the characters above already removed, since qBittorrent does not clean up names passed to a rename), reads back the exact file paths qBittorrent reports (which also reflect its content layout setting), creates the links at those paths, and then rechecks the torrent. If the file list cannot be read, the links are placed under that same folder name using the rules below.
+**qBittorrent does not use this option** (unless its file list cannot be read). For both normal and reverse-announce injections, nemorosa adds the torrent stopped, renames its root folder to the source torrent's folder exactly as qBittorrent reports it, matches the local files against the file list qBittorrent then reports, creates the links at those paths, and rechecks. If no link can be created, the torrent is removed again (its data is kept) along with only the links that attempt created.
 
-For other clients, and as the fallback for qBittorrent, `sanitize_paths` rewrites each link path element using the rules of libtorrent 2.1 (e.g. qBittorrent 5.3.1 ships libtorrent 2.1.3):
+For other clients, and as the fallback for qBittorrent, `sanitize_paths` rewrites each link path element with the rules of the client's libtorrent version. For libtorrent 2.1 (used for qBittorrent; e.g. qBittorrent 5.3.1 ships libtorrent 2.1.3):
 
 - Dropped: U+061C, U+200B–U+200F, U+202A–U+202E, U+2060–U+2064, U+2066–U+2069, U+FEFF, `/`, `\` and NUL
 - Replaced with `_`: C0 control characters (below U+0020), DEL (U+007F) and C1 control characters (U+0080–U+009F)
 - Everything else (accents, combining marks, U+00AD SOFT HYPHEN, ...) is kept as is
 
-libtorrent 2.0 differs: it drops only U+200E, U+200F and U+202A–U+202E and replaces only C0 control characters with `_`. Clients built on it (many qBittorrent 4.x and Deluge builds) can therefore write a different name than the fallback predicts when a name contains other formatting characters, DEL or C1 control characters.
+libtorrent 2.0 drops only U+200E, U+200F, U+202A–U+202E, `/` and `\`, and replaces only C0 control characters (including NUL) with `_`; it keeps DEL, C1 control characters and other formatting characters. nemorosa asks Deluge for its libtorrent version and uses the 2.1 rules for 2.1 or later, otherwise the 2.0 rules (also when the version is unknown).
 
 **Default:** `null` (auto-detect from client type)
 
