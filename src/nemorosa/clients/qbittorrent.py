@@ -614,6 +614,32 @@ class QBittorrentClient(TorrentClient):
                 new_path=new_name,
             )
         except qbittorrentapi.Conflict409Error:
+            # old_name is the raw torrent name; libtorrent may have dropped
+            # characters from the folder it created (e.g. U+200B). Retry from
+            # the root folder qBittorrent actually reports.
+            await self._rename_reported_root(torrent_hash, old_name, new_name)
+
+    async def _rename_reported_root(
+        self, torrent_hash: str, old_name: str, new_name: str
+    ) -> None:
+        """Rename the torrent's root folder as qBittorrent reports it, if any."""
+        try:
+            files = await asyncify(self.client.torrents_files)(
+                torrent_hash=torrent_hash
+            )
+            roots = {f.name.split("/", 1)[0] for f in files}
+            if len(roots) != 1 or not all("/" in f.name for f in files):
+                return
+            root = roots.pop()
+            if root in (old_name, new_name):
+                return
+            await asyncify(self.client.torrents_rename_folder)(
+                torrent_hash=torrent_hash,
+                old_path=root,
+                new_path=new_name,
+            )
+            logger.debug("Renamed reported root folder %r to %r", root, new_name)
+        except (qbittorrentapi.Conflict409Error, qbittorrentapi.NotFound404Error):
             pass
 
     async def _rename_file(

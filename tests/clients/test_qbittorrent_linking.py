@@ -338,6 +338,28 @@ async def test_rename_target_is_client_reported_root(
     assert link.read_bytes() == b"audio"  # nosec B101
 
 
+async def test_rename_starts_from_the_client_reported_root(
+    inject: Inject,
+    cfg: MagicMock,
+    qbit: QBittorrentClient,
+    no_sleep: None,
+    local: ClientTorrentInfo,
+    matched: Torrent,
+    tmp_path: Path,
+) -> None:
+    """The cross-seed's raw name has U+200B that the client dropped from its
+    folder: the rename must start from the folder the client reports."""
+    matched.metainfo["info"]["name"] = "Album\u200b"
+    fake = FakeQbitFolders(qbit, "Album", [(CLIENT_NAME, 5)])
+
+    ok = await inject(matched, local)
+
+    assert ok is True  # nosec B101
+    assert fake.renamed_to == ["Local Album"]  # nosec B101
+    link = tmp_path / "links" / "tracker" / "Local Album" / CLIENT_NAME
+    assert link.read_bytes() == b"audio"  # nosec B101
+
+
 async def test_falls_back_to_sanitized_names(
     inject: Inject,
     cfg: MagicMock,
