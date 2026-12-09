@@ -6,13 +6,16 @@ from unittest.mock import patch
 import pytest
 from torf import Torrent
 
+from nemorosa import filelinking
 from nemorosa.config import LinkType
 from nemorosa.filelinking import (
     LIBTORRENT_2_0_RULES,
     LIBTORRENT_2_1_RULES,
     create_directory_links,
+    create_file_links_at_paths,
     create_file_links_for_torrent,
     libtorrent_path_rules,
+    remove_created_paths,
     sanitize_path_element,
     sanitize_rel_path,
 )
@@ -261,3 +264,96 @@ def test_ordinary_path_still_links(tmp_path: Path) -> None:
 
     assert result == target  # nosec B101
     assert _files_under(target) == ["Album/CD1/01.flac"]  # nosec B101
+
+
+# --- Links already there, and what an attempt records as its own ---
+
+
+def test_symlink_from_an_earlier_attempt_is_kept(tmp_path: Path) -> None:
+    """A retry in symlink mode accepts the link the first attempt made."""
+    (tmp_path / "src.flac").write_bytes(b"x")
+    links = tmp_path / "links"
+    links.mkdir()
+    created: list[Path] = []
+
+    with patch("nemorosa.filelinking.config") as mock_config:
+        mock_config.cfg.linking.link_type = LinkType.SYMLINK
+        first = create_directory_links(tmp_path, links, {"src.flac": "a.flac"}, created)
+        again = create_directory_links(tmp_path, links, {"src.flac": "a.flac"}, created)
+
+    assert first == again == {"src.flac": True}  # nosec B101
+    assert (links / "a.flac").resolve() == (tmp_path / "src.flac").resolve()  # nosec B101
+    assert created == [links / "a.flac"]  # nosec B101
+
+
+def test_symlink_to_something_else_is_not_written_through(tmp_path: Path) -> None:
+    """A symlink at the destination that points elsewhere is refused, untouched."""
+    (tmp_path / "src.flac").write_bytes(b"x")
+    elsewhere = tmp_path / "elsewhere.flac"
+    links = tmp_path / "links"
+    links.mkdir()
+    (links / "a.flac").symlink_to(elsewhere)
+
+    with patch("nemorosa.filelinking.config") as mock_config:
+        mock_config.cfg.linking.link_type = LinkType.REFLINK_OR_COPY
+        result = create_directory_links(tmp_path, links, {"src.flac": "a.flac"})
+
+    assert result == {"src.flac": False}  # nosec B101
+    assert not elsewhere.exists()  # nosec B101
+
+
+def test_symlinked_parent_leaving_the_link_dir_is_refused(tmp_path: Path) -> None:
+    """A folder in the link path that is a symlink out of the link dir is refused."""
+    (tmp_path / "src.flac").write_bytes(b"x")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    links = tmp_path / "links"
+    links.mkdir()
+    (links / "Album").symlink_to(outside)
+
+    result = create_directory_links(tmp_path, links, {"src.flac": "Album/a.flac"})
+
+    assert result == {"src.flac": False}  # nosec B101
+    assert list(outside.iterdir()) == []  # nosec B101
+
+
+def test_paths_another_injection_creates_are_not_recorded(tmp_path: Path) -> None:
+    """Only the links and folders this call made are recorded for undo."""
+    source = tmp_path / "Local Album"
+    source.mkdir()
+    (source / "01.flac").write_bytes(b"1")
+    (source / "02.flac").write_bytes(b"2")
+    target = tmp_path / "links" / "tracker"
+    target.mkdir(parents=True)
+    real_create_file_link = filelinking.create_file_link
+
+    def create_file_link(
+        src: Path,
+        dest: Path,
+        link_type: LinkType | None = None,
+        created: list[Path] | None = None,
+    ) -> bool:
+        if dest.name == "01.flac":
+            # Another injection links the same destination for 02 meanwhile
+            real_create_file_link(source / "02.flac", dest.parent / "02.flac")
+        return real_create_file_link(src, dest, link_type, created)
+
+    created: list[Path] = []
+    with (
+        patch.object(filelinking, "create_file_link", create_file_link),
+        patch("nemorosa.filelinking.config") as mock_config,
+    ):
+        mock_config.cfg.linking.link_type = LinkType.HARDLINK
+        result = create_file_links_at_paths(
+            source,
+            target,
+            {"01.flac": "Album/01.flac", "02.flac": "Album/02.flac"},
+            "Local Album",
+            created,
+        )
+
+    assert result == target  # nosec B101
+    # The other injection made Album and 02.flac; only 01.flac is this call's
+    assert created == [target / "Album" / "01.flac"]  # nosec B101
+    remove_created_paths(created)
+    assert (target / "Album" / "02.flac").read_bytes() == b"2"  # nosec B101

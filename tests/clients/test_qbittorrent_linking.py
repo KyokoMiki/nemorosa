@@ -558,10 +558,15 @@ async def test_failed_attempt_removes_only_its_own_links(
 
     real_create_file_link = filelinking.create_file_link
 
-    def create_file_link(source: Path, dest: Path) -> bool:
+    def create_file_link(
+        source: Path,
+        dest: Path,
+        link_type: LinkType | None = None,
+        created: list[Path] | None = None,
+    ) -> bool:
         if dest.name == "03.flac":
             raise RuntimeError("disk went away")
-        return real_create_file_link(source, dest)
+        return real_create_file_link(source, dest, link_type, created)
 
     with patch.object(filelinking, "create_file_link", create_file_link):
         ok = await inject(torrent, local)

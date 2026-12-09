@@ -5,7 +5,6 @@ allowing files to be linked instead of copied to avoid duplicate storage.
 """
 
 import errno
-import os
 import posixpath
 import shutil
 import uuid
@@ -146,16 +145,21 @@ def torrent_link_path(
 def safe_link_destination(dest_dir: Path, link_path: str) -> Path | None:
     """Resolve a link path under dest_dir, or None if it would leave dest_dir.
 
-    Refuses empty and absolute paths and anything that resolves (following
-    ".." and existing symlinks) to dest_dir itself or outside it.
+    Refuses empty and absolute paths, a final element of "..", and any path
+    whose parent resolves (following ".." and existing symlinks) outside
+    dest_dir. The final element is not resolved: a symlink already there, such
+    as one a symlink-mode attempt made earlier, is returned as the link path.
     """
     if not link_path or link_path.startswith("/") or Path(link_path).is_absolute():
         return None
     base = dest_dir.resolve()
-    dest = (dest_dir / link_path).resolve()
-    if dest == base or not dest.is_relative_to(base):
+    joined = dest_dir / link_path
+    if joined.name in ("", ".", ".."):
         return None
-    return dest
+    parent = joined.parent.resolve()
+    if not parent.is_relative_to(base):
+        return None
+    return parent / joined.name
 
 
 def _safe_stat_dev(path: Path) -> int | None:
@@ -270,8 +274,65 @@ def _test_linking_in_directory(source_path: Path, link_dir: Path) -> bool:
         return False
 
 
+def _make_dirs(path: Path, created: list[Path] | None) -> None:
+    """Create path and its missing parents, recording in created each one made here."""
+    if created is None:
+        path.mkdir(parents=True, exist_ok=True)
+        return
+    missing: list[Path] = []
+    while not path.exists():
+        missing.append(path)
+        path = path.parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir()
+        except FileExistsError:
+            continue  # made by someone else in the meantime; not ours to undo
+        created.append(directory)
+
+
+def _existing_link_ok(source_path: Path, dest_path: Path) -> bool | None:
+    """Judge what is at dest_path: True to keep, False to refuse, None if nothing.
+
+    A symlink is kept only if it points at the source (an earlier symlink-mode
+    attempt); one pointing elsewhere is refused, so nothing writes through it.
+    """
+    if dest_path.is_symlink():
+        if dest_path.resolve() == source_path.resolve():
+            logger.debug("Link already exists: %s", dest_path)
+            return True
+        logger.error(
+            "Refusing to link %s: %s is a symlink to something else",
+            source_path,
+            dest_path,
+        )
+        return False
+    if dest_path.exists():
+        logger.debug("Link already exists: %s", dest_path)
+        return True
+    return None
+
+
+def _make_link(link_type: LinkType, resolved_source: Path, dest_path: Path) -> None:
+    """Create one link of link_type; raises OSError as the call it makes does."""
+    if link_type == LinkType.HARDLINK:
+        dest_path.hardlink_to(resolved_source)
+    elif link_type == LinkType.SYMLINK:
+        # Use absolute path for symlinks
+        dest_path.symlink_to(resolved_source)
+    elif link_type == LinkType.REFLINK:
+        # Strict reflink: raise if not supported
+        reflink(resolved_source, dest_path)
+    elif link_type == LinkType.REFLINK_OR_COPY:
+        # Reflink with fallback to copy
+        reflink_or_copy(resolved_source, dest_path)
+
+
 def create_file_link(
-    source_path: Path, dest_path: Path, link_type: LinkType | None = None
+    source_path: Path,
+    dest_path: Path,
+    link_type: LinkType | None = None,
+    created: list[Path] | None = None,
 ) -> bool:
     """Create a file link from source to destination.
 
@@ -279,6 +340,9 @@ def create_file_link(
         source_path: Path to the source file.
         dest_path: Path to the destination link.
         link_type: Type of link to create (uses config default if None).
+        created: If given, the link and each directory this call creates are
+            appended to it; paths that already existed, or that another
+            process created meanwhile, are not.
 
     Returns:
         True if link was created successfully, False otherwise.
@@ -288,29 +352,17 @@ def create_file_link(
 
     try:
         # Ensure destination directory exists
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        _make_dirs(dest_path.parent, created)
 
-        # Check if destination already exists
-        if dest_path.exists():
-            logger.debug("Link already exists: %s", dest_path)
-            return True
+        existing = _existing_link_ok(source_path, dest_path)
+        if existing is not None:
+            return existing
 
         # Resolve source path (unwind symlinks)
-        resolved_source = source_path.resolve()
+        _make_link(link_type, source_path.resolve(), dest_path)
 
-        # Create the appropriate type of link
-        if link_type == LinkType.HARDLINK:
-            dest_path.hardlink_to(resolved_source)
-        elif link_type == LinkType.SYMLINK:
-            # Use absolute path for symlinks
-            dest_path.symlink_to(resolved_source)
-        elif link_type == LinkType.REFLINK:
-            # Strict reflink: raise if not supported
-            reflink(resolved_source, dest_path)
-        elif link_type == LinkType.REFLINK_OR_COPY:
-            # Reflink with fallback to copy
-            reflink_or_copy(resolved_source, dest_path)
-
+        if created is not None:
+            created.append(dest_path)
         logger.debug("Created %s link: %s -> %s", link_type, source_path, dest_path)
         return True
 
@@ -333,7 +385,10 @@ def create_file_link(
 
 
 def create_directory_links(
-    source_dir: Path, dest_dir: Path, file_mapping: dict[str, str]
+    source_dir: Path,
+    dest_dir: Path,
+    file_mapping: dict[str, str],
+    created: list[Path] | None = None,
 ) -> dict[str, bool]:
     """Create links for multiple files in a directory structure.
 
@@ -341,6 +396,7 @@ def create_directory_links(
         source_dir: Source directory path.
         dest_dir: Destination directory path.
         file_mapping: Mapping of relative file paths to new names.
+        created: Passed to create_file_link (see there).
 
     Returns:
         Dictionary mapping file paths to success status.
@@ -360,7 +416,7 @@ def create_directory_links(
             )
             results[rel_path] = False
         elif source_path.exists():
-            success = create_file_link(source_path, dest_path)
+            success = create_file_link(source_path, dest_path, created=created)
             results[rel_path] = success
         else:
             logger.warning("Source file not found: %s", source_path)
@@ -432,28 +488,14 @@ def create_file_links_at_paths(
         file_mapping: Local relative path -> link path relative to target_dir.
         torrent_name: Name used in log messages.
         created: If given, every link and directory this call creates is
-            appended to it (paths that already existed are not), so a failed
-            attempt can be undone with remove_created_paths.
+            appended to it (paths that already existed, or that another
+            injection created meanwhile, are not), so a failed attempt can be
+            undone with remove_created_paths.
 
     Returns:
         target_dir if at least one link was created, otherwise None.
     """
-    if created is None:
-        return _link_and_report(source_dir, target_dir, file_mapping, torrent_name)
-
-    candidates: set[Path] = {target_dir.resolve()}
-    for link_path in file_mapping.values():
-        dest = safe_link_destination(target_dir, link_path)
-        if dest is not None:
-            candidates.add(dest)
-            candidates.update(
-                p for p in dest.parents if p.is_relative_to(target_dir.resolve())
-            )
-    missing = {p for p in candidates if not os.path.lexists(p)}
-    try:
-        return _link_and_report(source_dir, target_dir, file_mapping, torrent_name)
-    finally:
-        created.extend(p for p in missing if os.path.lexists(p))
+    return _link_and_report(source_dir, target_dir, file_mapping, torrent_name, created)
 
 
 def remove_created_paths(paths: list[Path]) -> None:
@@ -476,10 +518,14 @@ def remove_created_paths(paths: list[Path]) -> None:
 
 
 def _link_and_report(
-    source_dir: Path, target_dir: Path, file_mapping: dict[str, str], torrent_name: str
+    source_dir: Path,
+    target_dir: Path,
+    file_mapping: dict[str, str],
+    torrent_name: str,
+    created: list[Path] | None = None,
 ) -> Path | None:
     """Create the links and log how many succeeded (see create_file_links_at_paths)."""
-    results = create_directory_links(source_dir, target_dir, file_mapping)
+    results = create_directory_links(source_dir, target_dir, file_mapping, created)
 
     successful_links = sum(1 for success in results.values() if success)
     total_files = len(results)
