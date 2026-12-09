@@ -5,6 +5,7 @@ allowing files to be linked instead of copied to avoid duplicate storage.
 """
 
 import errno
+import os
 import posixpath
 import shutil
 import uuid
@@ -320,12 +321,39 @@ def _make_link(link_type: LinkType, resolved_source: Path, dest_path: Path) -> N
     elif link_type == LinkType.SYMLINK:
         # Use absolute path for symlinks
         dest_path.symlink_to(resolved_source)
-    elif link_type == LinkType.REFLINK:
-        # Strict reflink: raise if not supported
-        reflink(resolved_source, dest_path)
-    elif link_type == LinkType.REFLINK_OR_COPY:
-        # Reflink with fallback to copy
-        reflink_or_copy(resolved_source, dest_path)
+    elif link_type in (LinkType.REFLINK, LinkType.REFLINK_OR_COPY):
+        _copy_then_publish(link_type, resolved_source, dest_path)
+
+
+def _copy_then_publish(
+    link_type: LinkType, resolved_source: Path, dest_path: Path
+) -> None:
+    """Reflink (or copy) into a staging file, then link it into place.
+
+    A copy that fails partway leaves a partial file; it is the staging file,
+    which is always removed, so dest_path never holds one to be taken for a
+    finished link later. Publishing never replaces a file someone else made
+    meanwhile: it raises FileExistsError instead.
+    """
+    staging = dest_path.with_name(f".nemorosa-{uuid.uuid4().hex}.tmp")
+    try:
+        if link_type == LinkType.REFLINK:
+            # Strict reflink: raise if not supported
+            reflink(resolved_source, staging)
+        else:
+            # Reflink with fallback to copy
+            reflink_or_copy(resolved_source, staging)
+        try:
+            dest_path.hardlink_to(staging)
+        except FileExistsError:
+            raise
+        except OSError:
+            # No hard links on this filesystem: move it, if still free
+            if os.path.lexists(dest_path):
+                raise FileExistsError(errno.EEXIST, "exists", str(dest_path)) from None
+            staging.rename(dest_path)
+    finally:
+        staging.unlink(missing_ok=True)
 
 
 def create_file_link(

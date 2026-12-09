@@ -1,5 +1,6 @@
 """Unit tests for link-path handling in nemorosa.filelinking."""
 
+import errno
 from pathlib import Path
 from unittest.mock import patch
 
@@ -357,3 +358,73 @@ def test_paths_another_injection_creates_are_not_recorded(tmp_path: Path) -> Non
     assert created == [target / "Album" / "01.flac"]  # nosec B101
     remove_created_paths(created)
     assert (target / "Album" / "02.flac").read_bytes() == b"2"  # nosec B101
+
+
+def test_failed_copy_leaves_nothing_at_the_destination(tmp_path: Path) -> None:
+    """A copy that fails partway leaves no partial file to be taken for a link."""
+    (tmp_path / "src.flac").write_bytes(b"x")
+    links = tmp_path / "links"
+    links.mkdir()
+
+    def copy_then_fail(src: Path, dest: Path) -> None:
+        dest.write_bytes(b"part")
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    created: list[Path] = []
+    with (
+        patch.object(filelinking, "reflink_or_copy", copy_then_fail),
+        patch("nemorosa.filelinking.config") as mock_config,
+    ):
+        mock_config.cfg.linking.link_type = LinkType.REFLINK_OR_COPY
+        result = create_directory_links(
+            tmp_path, links, {"src.flac": "a.flac"}, created
+        )
+
+    assert result == {"src.flac": False}  # nosec B101
+    assert list(links.iterdir()) == []  # nosec B101
+    assert created == []  # nosec B101
+
+
+def test_copy_does_not_replace_a_file_made_meanwhile(tmp_path: Path) -> None:
+    """A destination another injection fills during the copy is kept, not recorded."""
+    (tmp_path / "src.flac").write_bytes(b"x")
+    links = tmp_path / "links"
+    links.mkdir()
+
+    def copy_while_other_writes(src: Path, dest: Path) -> None:
+        (links / "a.flac").write_bytes(b"other")
+        dest.write_bytes(src.read_bytes())
+
+    created: list[Path] = []
+    with (
+        patch.object(filelinking, "reflink_or_copy", copy_while_other_writes),
+        patch("nemorosa.filelinking.config") as mock_config,
+    ):
+        mock_config.cfg.linking.link_type = LinkType.REFLINK_OR_COPY
+        result = create_directory_links(
+            tmp_path, links, {"src.flac": "a.flac"}, created
+        )
+
+    assert result == {"src.flac": True}  # nosec B101
+    assert (links / "a.flac").read_bytes() == b"other"  # nosec B101
+    assert sorted(p.name for p in links.iterdir()) == ["a.flac"]  # nosec B101
+    assert created == []  # nosec B101
+
+
+def test_copy_lands_at_the_destination(tmp_path: Path) -> None:
+    """A finished copy is published at the destination and recorded."""
+    (tmp_path / "src.flac").write_bytes(b"x")
+    links = tmp_path / "links"
+    links.mkdir()
+
+    created: list[Path] = []
+    with patch("nemorosa.filelinking.config") as mock_config:
+        mock_config.cfg.linking.link_type = LinkType.REFLINK_OR_COPY
+        result = create_directory_links(
+            tmp_path, links, {"src.flac": "a.flac"}, created
+        )
+
+    assert result == {"src.flac": True}  # nosec B101
+    assert (links / "a.flac").read_bytes() == b"x"  # nosec B101
+    assert sorted(p.name for p in links.iterdir()) == ["a.flac"]  # nosec B101
+    assert created == [links / "a.flac"]  # nosec B101
