@@ -8,6 +8,7 @@ import posixpath
 import time
 from typing import TYPE_CHECKING
 
+import anyio
 import qbittorrentapi
 from anyio import Path
 from asyncer import asyncify
@@ -35,6 +36,12 @@ if TYPE_CHECKING:
 
 # Category suffix for duplicate categories feature
 CATEGORY_SUFFIX = ".nemorosa"
+
+# How long to wait for a just-added torrent's file list. qBittorrent < 5.2
+# answers torrents/add before the torrent exists, so torrents/files can 404
+# for a moment.
+FILE_LIST_TIMEOUT = 10.0
+FILE_LIST_POLL_INTERVAL = 0.5
 
 # State mapping for qBittorrent torrent client
 QBITTORRENT_STATE_MAPPING = {
@@ -105,6 +112,8 @@ _QBITTORRENT_FIELD_SPECS = {
 
 class QBittorrentClient(TorrentClient):
     """qBittorrent torrent client implementation."""
+
+    supports_client_file_paths = True
 
     def __init__(
         self,
@@ -281,6 +290,46 @@ class QBittorrentClient(TorrentClient):
                 for h in torrent_hashes
                 if h in self._torrent_states_cache
             }
+
+    async def get_client_file_paths(
+        self, torrent_hash: str
+    ) -> list[tuple[str, int]] | None:
+        """Get the file paths qBittorrent will use for an added torrent.
+
+        Reads torrents/files, whose names already carry libtorrent's filename
+        sanitization and qBittorrent's content layout (root folder handling).
+        Polls briefly, since the torrent may not be listed right after
+        torrents/add.
+
+        Args:
+            torrent_hash: Hash of a torrent already added to qBittorrent.
+
+        Returns:
+            ``(path, size)`` of every file in torrent order, relative to the
+            save path, or None if the list could not be read in time.
+        """
+        deadline = anyio.current_time() + FILE_LIST_TIMEOUT
+        while True:
+            try:
+                files = await asyncify(self.client.torrents_files)(
+                    torrent_hash=torrent_hash
+                )
+                if files:
+                    # qBittorrent lists files in file-index (torrent) order
+                    return [(f.name, f.size) for f in files]
+            except qbittorrentapi.NotFound404Error:
+                pass
+            except Exception as e:
+                logger.warning("Failed to get file list for %s: %s", torrent_hash, e)
+                return None
+            if anyio.current_time() >= deadline:
+                logger.warning(
+                    "File list for %s not available after %ss",
+                    torrent_hash,
+                    FILE_LIST_TIMEOUT,
+                )
+                return None
+            await anyio.sleep(FILE_LIST_POLL_INTERVAL)
 
     # endregion
 
@@ -497,6 +546,15 @@ class QBittorrentClient(TorrentClient):
                 tags=tags,
                 use_auto_torrent_management=use_auto_tmm,
                 is_skip_checking=hash_match,
+                # The data is already at save_path: never let qBittorrent look
+                # in its incomplete/temp download path instead ("Keep incomplete
+                # torrents in" applies to the recheck of a stopped cross-seed)
+                use_download_path=False,
+                # Linking puts files under the torrent's root folder; pin the
+                # layout so the server's default can't add or drop it
+                content_layout=(
+                    "Original" if config.cfg.linking.enable_linking else None
+                ),
             )
         except qbittorrentapi.Conflict409Error as e:
             # qBittorrent 5.2+ returns HTTP 409 when the torrent already exists
@@ -565,6 +623,51 @@ class QBittorrentClient(TorrentClient):
                 new_path=new_name,
             )
         except qbittorrentapi.Conflict409Error:
+            pass
+
+    async def _rename_linked_torrent(
+        self, torrent_hash: str, old_name: str, new_name: str
+    ) -> None:
+        """Rename a torrent whose root folder is nemorosa's link folder.
+
+        old_name is the raw torrent name; libtorrent may have dropped characters
+        from the folder it created (e.g. U+200B), so a 409 there is retried from
+        the root folder qBittorrent reports. Never used for a torrent that
+        shares the source's data in place (non-linking mode, or the in-place
+        fallback), where that root could be the source's own folder.
+        """
+        try:
+            await asyncify(self.client.torrents_rename)(
+                torrent_hash=torrent_hash,
+                new_torrent_name=new_name,
+            )
+            await asyncify(self.client.torrents_rename_folder)(
+                torrent_hash=torrent_hash,
+                old_path=old_name,
+                new_path=new_name,
+            )
+        except qbittorrentapi.Conflict409Error:
+            await self._rename_reported_root(torrent_hash, new_name)
+
+    async def _rename_reported_root(self, torrent_hash: str, new_name: str) -> None:
+        """Rename the root folder qBittorrent reports to new_name, if it differs."""
+        try:
+            files = await asyncify(self.client.torrents_files)(
+                torrent_hash=torrent_hash
+            )
+            roots = {f.name.split("/", 1)[0] for f in files}
+            if len(roots) != 1 or not all("/" in f.name for f in files):
+                return
+            root = roots.pop()
+            if root == new_name:
+                return
+            await asyncify(self.client.torrents_rename_folder)(
+                torrent_hash=torrent_hash,
+                old_path=root,
+                new_path=new_name,
+            )
+            logger.debug("Renamed reported root folder %r to %r", root, new_name)
+        except (qbittorrentapi.Conflict409Error, qbittorrentapi.NotFound404Error):
             pass
 
     async def _rename_file(

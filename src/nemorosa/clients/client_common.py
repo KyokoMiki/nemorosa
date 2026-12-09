@@ -9,7 +9,7 @@ import logging
 import posixpath
 import shutil
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from itertools import groupby
@@ -21,11 +21,18 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 from asyncer import asyncify
-from tenacity import before_sleep_log, retry, stop_after_attempt, wait_fixed
+from tenacity import (
+    before_sleep_log,
+    retry,
+    retry_if_not_exception_type,
+    stop_after_attempt,
+    wait_fixed,
+)
 from torf import Torrent
 
 from nemorosa import config, filecompare, logger
 from nemorosa.config import DownloaderConfig
+from nemorosa.filelinking import LIBTORRENT_2_1_RULES, PathRules
 
 if TYPE_CHECKING:
     from nemorosa.db import NemorosaDatabase
@@ -119,6 +126,10 @@ class TorrentConflictError(Exception):
     """Exception raised when torrent cannot coexist with local torrent."""
 
 
+class InjectionAbortedError(Exception):
+    """Raised by an inject_torrent on_added hook to fail without retrying."""
+
+
 class ClientTorrentFile(msgspec.Struct):
     """Represents a file within a torrent from torrent client."""
 
@@ -163,6 +174,12 @@ class TorrentClient(ABC):
     # Class attribute: whether client supports fast resume
     # (skip verification on hash mismatch)
     supports_fast_resume = False
+    # Class attribute: whether get_client_file_paths can report the on-disk
+    # paths of a just-added torrent (lets linking mode link at exactly those)
+    supports_client_file_paths = False
+    # libtorrent filename rules this client follows (see filelinking); clients
+    # that know their libtorrent version may set it per instance
+    libtorrent_path_rules: PathRules = LIBTORRENT_2_1_RULES
 
     def __init__(
         self,
@@ -193,6 +210,42 @@ class TorrentClient(ABC):
     def client_key(self) -> str:
         """Client key used as identity for database cache isolation."""
         return self.downloader_config.client_key
+
+    @property
+    def link_path_rules(self) -> PathRules | None:
+        """libtorrent rules to rewrite link-path elements with, or None.
+
+        Resolves the per-client ``sanitize_paths`` config (client-aware default)
+        to this client's rule table. Used when linking without client-reported
+        paths (see ``supports_client_file_paths``).
+        """
+        if not self.downloader_config.effective_sanitize_paths:
+            return None
+        return self.libtorrent_path_rules
+
+    async def get_client_file_paths(
+        self, torrent_hash: str
+    ) -> list[tuple[str, int]] | None:
+        """Get the file paths the client will use for an added torrent.
+
+        Only meaningful when ``supports_client_file_paths`` is True.
+
+        Args:
+            torrent_hash: Hash of a torrent already added to the client.
+
+        Returns:
+            ``(path, size)`` of every file in torrent order, relative to the
+            torrent's save path, or None if unavailable.
+        """
+        return None
+
+    async def remove_torrent(self, torrent_hash: str) -> None:
+        """Remove a torrent from the client, keeping its data on disk.
+
+        Args:
+            torrent_hash: Hash of the torrent to remove.
+        """
+        await self._remove_torrent(torrent_hash)
 
     # region Abstract Public
 
@@ -293,6 +346,24 @@ class TorrentClient(ABC):
             old_name (str): Old torrent name.
             new_name (str): New torrent name.
         """
+
+    async def _rename_linked_torrent(
+        self, torrent_hash: str, old_name: str, new_name: str
+    ) -> None:
+        """Rename a torrent whose root folder nemorosa created in its link dir.
+
+        Used only on the client-path linking flow, where the root folder holds
+        this torrent's links alone, so a client may fall back to renaming the
+        folder it actually reports when old_name (the raw torrent name) does not
+        match it. Never used for a torrent sharing data in place. Default: the
+        same as _rename_torrent.
+
+        Args:
+            torrent_hash: Torrent hash.
+            old_name: Old torrent name (raw, from the .torrent).
+            new_name: New torrent name.
+        """
+        await self._rename_torrent(torrent_hash, old_name, new_name)
 
     @abstractmethod
     async def _rename_file(
@@ -905,6 +976,7 @@ class TorrentClient(ABC):
         rename_map: dict,
         hash_match: bool,
         local_torrent_hash: str = "",
+        on_added: Callable[[str], Awaitable[None]] | None = None,
     ) -> tuple[bool, bool]:
         """Inject torrent into client (includes complete logic).
 
@@ -918,6 +990,11 @@ class TorrentClient(ABC):
             hash_match (bool): Whether this is a hash match, if True, skip verification.
             local_torrent_hash (str): Hash of the original local torrent.
                 Used for duplicate_categories feature.
+            on_added: Optional coroutine called with the torrent hash once the
+                torrent is added (stopped) and renamed, before verification.
+                It may run again if the rename/verify step is retried, except
+                after it raises InjectionAbortedError. An exception from it
+                fails the injection.
 
         Returns:
             tuple[bool, bool]: (success, verified) where:
@@ -978,6 +1055,7 @@ class TorrentClient(ABC):
                 rename_map=rename_map,
                 name_differs=name_differs,
                 hash_match=hash_match,
+                on_added=on_added,
             )
             logger.success("Torrent injected successfully")
             return True, should_verify
@@ -995,6 +1073,7 @@ class TorrentClient(ABC):
             return False, False
 
     @retry(
+        retry=retry_if_not_exception_type(InjectionAbortedError),
         stop=stop_after_attempt(8),
         wait=wait_fixed(2),
         before_sleep=before_sleep_log(logging.getLogger("nemorosa"), logging.DEBUG),
@@ -1008,6 +1087,7 @@ class TorrentClient(ABC):
         rename_map: dict[str, str],
         name_differs: bool,
         hash_match: bool,
+        on_added: Callable[[str], Awaitable[None]] | None = None,
     ) -> bool:
         """Perform torrent rename and verification with retry logic.
 
@@ -1021,6 +1101,8 @@ class TorrentClient(ABC):
             rename_map: File rename mapping.
             name_differs: Whether the torrent name differs from local name.
             hash_match: Whether this is a hash match.
+            on_added: Optional coroutine run after renaming, before verifying
+                (see inject_torrent).
 
         Returns:
             True if verification was performed, False otherwise.
@@ -1030,7 +1112,14 @@ class TorrentClient(ABC):
         """
         # Rename entire torrent
         if current_name != local_torrent_name:
-            await self._rename_torrent(torrent_hash, current_name, local_torrent_name)
+            # On the client-path flow the root is a folder in nemorosa's link
+            # directory; anywhere else it may be shared data, renamed only as is
+            rename = (
+                self._rename_linked_torrent
+                if on_added is not None
+                else self._rename_torrent
+            )
+            await rename(torrent_hash, current_name, local_torrent_name)
             logger.debug(
                 "Renamed torrent from %s to %s", current_name, local_torrent_name
             )
@@ -1056,6 +1145,9 @@ class TorrentClient(ABC):
                         torrent_file_name,
                         local_file_name,
                     )
+
+        if on_added is not None:
+            await on_added(torrent_hash)
 
         # Verify torrent (if renaming was performed or not hash match for
         # clients without fast resume)

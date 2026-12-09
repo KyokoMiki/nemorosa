@@ -32,6 +32,7 @@ def mock_injector() -> MagicMock:
     injector = MagicMock(spec=TorrentInjector)
     injector.inject_matched_torrent = AsyncMock(return_value=True)
     injector.prepare_linked_download_dir = AsyncMock(return_value="/downloads")
+    injector.link_at_client_paths = AsyncMock(return_value=None)
     return injector
 
 

@@ -14,6 +14,7 @@ from anyio import Path
 from asyncer import asyncify
 
 from nemorosa import logger
+from nemorosa.filelinking import libtorrent_path_rules
 
 from .client_common import (
     TORRENT_CLIENT_TIMEOUT,
@@ -120,6 +121,19 @@ class DelugeClient(TorrentClient):
         )
         # Connect to Deluge daemon
         self.client.connect()
+
+        # sanitize_paths rules follow the daemon's libtorrent: 2.1 or later
+        # gets the 2.1 rules. Anything else, including an unknown version or a
+        # failed call, gets the 2.0 rules by design, because most Deluge
+        # builds ship libtorrent 2.0.
+        try:
+            lt_version = self.client.call("core.get_libtorrent_version")
+        except Exception as e:
+            logger.debug("Could not get Deluge's libtorrent version: %s", e)
+            lt_version = None
+        self.libtorrent_path_rules = libtorrent_path_rules(
+            lt_version if isinstance(lt_version, str) else None
+        )
 
         self.field_config = _DELUGE_FIELD_SPECS
 

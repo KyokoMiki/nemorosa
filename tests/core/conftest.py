@@ -16,6 +16,7 @@ from nemorosa.clients.client_common import (
 def mock_torrent_client() -> MagicMock:
     """Create a mock TorrentClient."""
     client = MagicMock(spec=TorrentClient)
+    client.supports_client_file_paths = False
     client.inject_torrent = AsyncMock(return_value=(True, "hash123"))
     client.get_torrent_object = AsyncMock(return_value=None)
     client.get_filtered_torrents = AsyncMock(return_value={})

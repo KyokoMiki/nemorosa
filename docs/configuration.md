@@ -51,6 +51,7 @@ downloader:
     tags: null
     use_unified_labels: true
     duplicate_categories: false
+    sanitize_paths: null
 
 target_site:
   # Target tracker settings
@@ -449,6 +450,37 @@ qBittorrent/Deluge specific setting (only takes effect when `use_unified_labels`
 ```yaml
 downloader:
   - duplicate_categories: false
+```
+
+### `sanitize_paths`
+
+How nemorosa names link paths for clients that cannot report their own file paths. Only affects **linking mode**.
+
+libtorrent-based clients (qBittorrent, Deluge) rewrite some characters in file and folder names when they read a torrent: invisible or bidi formatting characters such as U+200E (LEFT-TO-RIGHT MARK) are dropped, and control characters are replaced with `_` (for example, a file name containing the C1 control character U+0092 between `Mark` and `s Theme.flac` is saved as `Mark_s Theme.flac`). If the link nemorosa creates is named differently from the file the client looks for, the client finds nothing and the torrent stays stuck at 0%.
+
+**qBittorrent does not use this option** (unless its file list cannot be read). For both normal and reverse-announce injections, nemorosa adds the torrent stopped (ignoring any temporary download path, with the "Original" content layout), renames its root folder to the source torrent's root folder exactly as qBittorrent reports it (only if the source has one: a source added without a subfolder keeps the cross-seed's own root), matches the local files against the file list qBittorrent then reports, creates the links at those paths, and rechecks. If no link can be created, the torrent is removed again (its data is kept) along with only the links that attempt created.
+
+For other clients, and as the fallback for qBittorrent, `sanitize_paths` rewrites each link path element with the rules of the client's libtorrent version. Path elements that end up empty, `.` or `..` are dropped (a file left without a name is not linked), and no link is ever created outside the link directory. For libtorrent 2.1 (used for qBittorrent; e.g. qBittorrent 5.3.1 ships libtorrent 2.1.3):
+
+- Dropped: U+061C, U+200B–U+200F, U+202A–U+202E, U+2060–U+2064, U+2066–U+2069, U+FEFF, `/`, `\` and NUL
+- Replaced with `_`: C0 control characters (below U+0020), DEL (U+007F) and C1 control characters (U+0080–U+009F)
+- Everything else (accents, combining marks, U+00AD SOFT HYPHEN, ...) is kept as is
+
+libtorrent 2.0 drops only U+200E, U+200F, U+202A–U+202E, `/` and `\`, and replaces only C0 control characters (including NUL) with `_`; it keeps DEL, C1 control characters and other formatting characters. For Deluge, nemorosa asks the daemon for its libtorrent version: 2.1 or later gets the 2.1 rules. Any other answer, including an unknown version or a failed request, gets the 2.0 rules. This is deliberate, because most Deluge builds ship libtorrent 2.0.
+
+**Default:** `null` (auto-detect from client type)
+
+**Behavior:**
+
+- When unset (`null`): defaults per client type — `true` for qBittorrent and Deluge, `false` for Transmission and rTorrent (which don't rewrite these characters)
+- When `true`: always sanitize link path elements
+- When `false`: never sanitize; use the raw torrent names
+
+**Note:** Only affects linking mode. The non-linking (rename) path is unaffected, since the client applies its own sanitization there.
+
+```yaml
+downloader:
+  - sanitize_paths: null
 ```
 
 ## Target Site Settings
