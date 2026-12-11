@@ -492,6 +492,12 @@ class QBittorrentClient(TorrentClient):
             result = await asyncify(self.client.torrents_add)(
                 torrent_files=torrent_data,
                 save_path=download_dir if not use_auto_tmm else None,
+                # The data is already on disk at save_path. With "Keep incomplete
+                # torrents in" enabled, qBittorrent puts a new torrent in that
+                # download path unless one of its files already exists in
+                # save_path under the torrent's own names; for a match that is
+                # renamed after adding, none do, and the recheck finds 0%.
+                use_download_path=False if not use_auto_tmm else None,
                 is_paused=True,
                 category=category,
                 tags=tags,
