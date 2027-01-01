@@ -77,54 +77,52 @@ class TestHashBasedSearch:
         assert tid is None
         assert matched is None
 
-    async def test_tries_alternate_source_flags_for_red(
+    @pytest.mark.parametrize(
+        ("target", "flags"),
+        [
+            ("RED", ["RED", "PTH", None]),
+            ("OPS", ["OPS", "APL", None]),
+            ("DICMusic", ["DICMusic", None]),
+        ],
+    )
+    async def test_tries_source_flags_likeliest_first(
+        self,
+        searcher: TorrentSearcher,
+        mock_api: MagicMock,
+        sample_torrent: Torrent,
+        target: str,
+        flags: list[str | None],
+    ) -> None:
+        """Should look up the current flag, older ones, then no flag at all."""
+        mock_api.spec.source_flag = target
+        expected = []
+        for flag in flags:
+            torrent = Torrent.copy(sample_torrent)
+            torrent.metainfo["info"].pop("source", None)
+            if flag is not None:
+                torrent.metainfo["info"]["source"] = flag
+            expected.append(torrent.infohash)
+
+        await searcher.hash_based_search(torrent_object=sample_torrent, api=mock_api)
+
+        calls = mock_api.search_torrent_by_hash.await_args_list
+        assert [call.args[0] for call in calls] == expected
+
+    async def test_stops_at_the_first_match(
         self, searcher: TorrentSearcher, mock_api: MagicMock, sample_torrent: Torrent
     ) -> None:
-        """Should try RED, empty, and PTH source flags for RED tracker."""
-        call_count = 0
-
-        async def side_effect(torrent_hash: str):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 3:  # Third call (PTH flag)
-                return TorrentSearchResult(
-                    torrent_id=99, size=50000000, title="Test Torrent"
-                )
-            return None
-
-        mock_api.search_torrent_by_hash = AsyncMock(side_effect=side_effect)
+        """Should not spend a request once a flag has matched."""
+        found = TorrentSearchResult(torrent_id=99, size=50000000, title="Test")
+        mock_api.search_torrent_by_hash = AsyncMock(side_effect=[None, found])
 
         tid, matched = await searcher.hash_based_search(
             torrent_object=sample_torrent, api=mock_api
         )
 
         assert tid == 99
-        assert call_count == 3
-
-    async def test_tries_alternate_source_flags_for_ops(
-        self, searcher: TorrentSearcher, mock_api: MagicMock, sample_torrent: Torrent
-    ) -> None:
-        """Should try OPS, empty, and APL source flags for OPS tracker."""
-        mock_api.spec.source_flag = "OPS"
-        call_count = 0
-
-        async def side_effect(torrent_hash: str):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 3:  # Third call (APL flag)
-                return TorrentSearchResult(
-                    torrent_id=77, size=50000000, title="Test Torrent"
-                )
-            return None
-
-        mock_api.search_torrent_by_hash = AsyncMock(side_effect=side_effect)
-
-        tid, matched = await searcher.hash_based_search(
-            torrent_object=sample_torrent, api=mock_api
-        )
-
-        assert tid == 77
-        assert call_count == 3
+        assert matched is not None
+        assert matched.source == "PTH"
+        assert mock_api.search_torrent_by_hash.await_count == 2
 
     async def test_exception_during_hash_search_continues(
         self, searcher: TorrentSearcher, mock_api: MagicMock, sample_torrent: Torrent
