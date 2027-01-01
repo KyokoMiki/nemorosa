@@ -68,6 +68,11 @@ class TorrentSearcher:
                 if result is not None:
                     logger.success("Found torrent by hash! Hash: %s", torrent_hash)
                     logger.success("Found match! Torrent ID: %d", result.torrent_id)
+                    if api.passkey is None:
+                        # Without it the announce URL cannot be built here.
+                        return result.torrent_id, await self._download(
+                            result.torrent_id, api
+                        )
                     torrent_copy.comment = api.get_torrent_url(result.torrent_id)
                     torrent_copy.trackers = [api.announce]
                     return result.torrent_id, torrent_copy
@@ -245,14 +250,25 @@ class TorrentSearcher:
         if tid is None:
             return tid, None
 
+        return tid, await self._download(tid, api)
+
+    async def _download(self, tid: int, api: "GazelleAPI") -> Torrent | None:
+        """Download a matched torrent.
+
+        Args:
+            tid: Torrent ID on the target site.
+            api: API instance for the target site.
+
+        Returns:
+            The torrent, or None if the download failed.
+        """
         try:
-            matched_torrent = await api.download_torrent(tid)
-            return tid, matched_torrent
+            return await api.download_torrent(tid)
         except Exception as e:
             logger.error(
                 "Failed to download torrent data for torrent ID: %d: %s", tid, e
             )
-            return tid, None
+            return None
 
     def _select_check_file(
         self,

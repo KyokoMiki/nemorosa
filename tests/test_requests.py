@@ -55,7 +55,11 @@ def failure(status: int, error: str, **headers: str) -> FakeResponse:
     return FakeResponse(status, json.dumps(body).encode(), headers)
 
 
-JSON_SITES = ["https://redacted.sh", "https://orpheus.network"]
+JSON_SITES = [
+    "https://redacted.sh",
+    "https://orpheus.network",
+    "https://libble.me",
+]
 every_json_site = pytest.mark.parametrize("server", JSON_SITES)
 
 
