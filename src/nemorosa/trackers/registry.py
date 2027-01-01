@@ -15,6 +15,7 @@ from .gazelle_games import GazelleGamesNet
 from .gazelle_html import GazelleParser
 from .gazelle_json import GazelleJSONAPI
 from .jpopsuki import JPopSuki
+from .libble import Libble, LibbleAPI
 
 # Type alias for API instance types
 GazelleAPI: TypeAlias = GazelleJSONAPI | GazelleParser | GazelleGamesNet | JPopSuki
@@ -28,8 +29,10 @@ TRACKER_REGISTRY: dict[str, tuple[type[GazelleAPI], TrackerSpec]] = {
     "https://redacted.sh": (
         GazelleJSONAPI,
         TrackerSpec(
-            rate_limit_max_requests=10,
-            rate_limit_period=10.0,
+            # 10 requests in 10 seconds, spread out because AsyncLimiter would
+            # allow a burst on top of the refill.
+            rate_limit_max_requests=1,
+            rate_limit_period=1.0,
             source_flag="RED",
             tracker_url="https://flacsfor.me",
             tracker_query="flacsfor.me",
@@ -38,8 +41,10 @@ TRACKER_REGISTRY: dict[str, tuple[type[GazelleAPI], TrackerSpec]] = {
     "https://orpheus.network": (
         GazelleJSONAPI,
         TrackerSpec(
-            rate_limit_max_requests=5,
-            rate_limit_period=10.0,
+            # 5 requests in 10 seconds, spread out for the same reason. Going
+            # over costs a wait of a minute.
+            rate_limit_max_requests=1,
+            rate_limit_period=2.0,
             source_flag="OPS",
             tracker_url="https://home.opsfet.ch",
             tracker_query="home.opsfet.ch",
@@ -68,7 +73,7 @@ TRACKER_REGISTRY: dict[str, tuple[type[GazelleAPI], TrackerSpec]] = {
         ),
     ),
     "https://libble.me": (
-        GazelleParser,
+        Libble,
         TrackerSpec(
             rate_limit_max_requests=2,
             rate_limit_period=10.0,
@@ -113,6 +118,24 @@ TRACKER_REGISTRY: dict[str, tuple[type[GazelleAPI], TrackerSpec]] = {
 }
 
 
+# Sites that have both an API and pages to scrape. The API is used when an
+# api_key is configured, and TRACKER_REGISTRY otherwise.
+TOKEN_API_REGISTRY: dict[str, tuple[type[GazelleAPI], TrackerSpec]] = {
+    "https://libble.me": (
+        LibbleAPI,
+        TrackerSpec(
+            # 5 requests in 10 seconds, spread out because AsyncLimiter would
+            # allow a burst on top of the refill.
+            rate_limit_max_requests=1,
+            rate_limit_period=2.0,
+            source_flag="LENNY",
+            tracker_url="https://tracker.libble.me:34443",
+            tracker_query="tracker.libble.me",
+        ),
+    ),
+}
+
+
 def get_api_instance(
     server: str,
     cookies: SimpleCookie | None = None,
@@ -134,7 +157,12 @@ def get_api_instance(
     if server not in TRACKER_REGISTRY:
         raise UnsupportedTrackerError(f"Unsupported server: {server}")
 
-    api_class, spec = TRACKER_REGISTRY[server]
+    registry = (
+        TOKEN_API_REGISTRY
+        if api_key and server in TOKEN_API_REGISTRY
+        else TRACKER_REGISTRY
+    )
+    api_class, spec = registry[server]
     return api_class(server=server, spec=spec, cookies=cookies, api_key=api_key)
 
 

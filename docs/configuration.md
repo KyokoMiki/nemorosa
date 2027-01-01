@@ -467,7 +467,11 @@ target_site:
     api_key: "your_api_key_here"
   - server: "https://gazellegames.net"
     api_key: "your_api_key_here"
+  - server: "https://libble.me"
+    api_key: "your_api_token_here"
 ```
+
+Libble also works with a `cookie`, as below. If both are set, the token is used.
 
 ### Gazelle (Legacy) Sites
 

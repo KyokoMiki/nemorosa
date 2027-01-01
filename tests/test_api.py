@@ -10,6 +10,7 @@ from nemorosa.trackers import (
     GazelleGamesNet,
     GazelleJSONAPI,
     GazelleParser,
+    RequestException,
     TrackerSpec,
     UnsupportedTrackerError,
     get_api_instance,
@@ -290,7 +291,81 @@ class TestGazelleParserParseResults:
         assert results == []
 
 
+# --- Tests for lookups ---
+
+
+class TestLookupErrors:
+    """A miss is an answer, and an error is not."""
+
+    @pytest.fixture
+    def api(self, mock_session: MagicMock, test_spec: TrackerSpec) -> GazelleJSONAPI:
+        """Create an API whose answers each test sets."""
+        return GazelleJSONAPI(
+            "https://redacted.sh", spec=test_spec, session=mock_session
+        )
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            "bad parameters",
+            "bad hash parameter",
+            "bad id parameter",
+            "torrent not found",
+        ],
+    )
+    async def test_unknown_hash_is_a_miss(
+        self, api: GazelleJSONAPI, error: str
+    ) -> None:
+        """Should return None for what sites answer to an unknown hash."""
+        api.api = AsyncMock(return_value={"status": "failure", "error": error})
+        assert await api.search_torrent_by_hash("0" * 40) is None
+
+    async def test_deleted_torrent_has_no_files(self, api: GazelleJSONAPI) -> None:
+        """Should return no files when the site does not have the torrent."""
+        answer = {"status": "failure", "error": "bad id parameter"}
+        api.api = AsyncMock(return_value=answer)
+        assert await api.get_torrent_fdict(1) == {}
+
+    async def test_refused_file_list_raises(self, api: GazelleJSONAPI) -> None:
+        """Should not take a refusal for an empty file list."""
+        answer = {"status": "failure", "error": "unavailable"}
+        api.api = AsyncMock(return_value=answer)
+        with pytest.raises(RequestException, match="unavailable"):
+            await api.get_torrent_fdict(1)
+
+
 # --- Tests for session injection ---
+
+
+LIBBLE_ROWS = """
+<table>
+  <tr class="group_torrent groupid_1">
+    <td class="edition_info" colspan="10">Original Release</td>
+  </tr>
+  <tr class="group_torrent groupid_1">
+    <td colspan="4">
+      <a href="torrents.php?action=download&amp;id=99550&amp;torrent_pass=p">DL</a>
+    </td>
+    <td>12</td><td>9 years ago</td><td>240.71 MB</td>
+    <td>42</td><td>7</td><td>0</td>
+  </tr>
+</table>
+"""
+
+
+class TestLibble:
+    """Tests for Libble's results page layout."""
+
+    async def test_size_column(self) -> None:
+        """The size is read, not the snatch count beside it."""
+        api = get_api_instance("https://libble.me")
+        try:
+            assert isinstance(api, GazelleParser)
+            results = api.parse_search_results(LIBBLE_ROWS)
+        finally:
+            await api.close()
+
+        assert [(r.torrent_id, r.size) for r in results] == [(99550, 252402728)]
 
 
 class TestSessionInjection:

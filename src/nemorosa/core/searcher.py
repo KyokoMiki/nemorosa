@@ -45,6 +45,9 @@ class TorrentSearcher:
 
         Returns:
             Torrent ID and matched torrent if found, (None, None) otherwise.
+
+        Raises:
+            Exception: The last failed lookup, if no other one found a match.
         """
         torrent_copy = Torrent.copy(torrent_object)
         target_source_flag = api.spec.source_flag
@@ -55,6 +58,7 @@ class TorrentSearcher:
         elif target_source_flag == "OPS":
             source_flags.add("APL")
 
+        failure = None
         for flag in source_flags:
             try:
                 torrent_copy.source = flag
@@ -64,12 +68,21 @@ class TorrentSearcher:
                 if result is not None:
                     logger.success("Found torrent by hash! Hash: %s", torrent_hash)
                     logger.success("Found match! Torrent ID: %d", result.torrent_id)
+                    if api.passkey is None:
+                        # Without it the announce URL cannot be built here.
+                        return result.torrent_id, await self._download(
+                            result.torrent_id, api
+                        )
                     torrent_copy.comment = api.get_torrent_url(result.torrent_id)
                     torrent_copy.trackers = [api.announce]
                     return result.torrent_id, torrent_copy
             except Exception as e:
                 logger.debug("Hash search failed for source '%s': %s", flag, e)
+                failure = e
 
+        # The torrent may be there under the hash that got no answer.
+        if failure is not None:
+            raise failure
         return None, None
 
     async def _search_with_fallback(
@@ -155,6 +168,10 @@ class TorrentSearcher:
             return tid, False
 
         # Handle cases with too many results
+        narrowed = len(torrents) > MAX_SEARCH_RESULTS and not api.has_exact_search_sizes
+        if narrowed:
+            torrents = [t for t in torrents if is_size_approx_equal(t.size, tsize)]
+            logger.debug("Narrowed by approximate size to %d result(s)", len(torrents))
         if len(torrents) > MAX_SEARCH_RESULTS:
             logger.warning(
                 "Too many results found for file '%s' (%s). Skipping.",
@@ -195,7 +212,9 @@ class TorrentSearcher:
             return tid, False
 
         logger.debug("No more results for file '%s'", fname)
-        if is_music_file(fname):
+        # The size drops a release that only adds a file, so after that the next
+        # filename still gets its turn.
+        if is_music_file(fname) and not narrowed:
             logger.debug("Stopping search as music file match is not found")
             return None, False
 
@@ -231,14 +250,25 @@ class TorrentSearcher:
         if tid is None:
             return tid, None
 
+        return tid, await self._download(tid, api)
+
+    async def _download(self, tid: int, api: "GazelleAPI") -> Torrent | None:
+        """Download a matched torrent.
+
+        Args:
+            tid: Torrent ID on the target site.
+            api: API instance for the target site.
+
+        Returns:
+            The torrent, or None if the download failed.
+        """
         try:
-            matched_torrent = await api.download_torrent(tid)
-            return tid, matched_torrent
+            return await api.download_torrent(tid)
         except Exception as e:
             logger.error(
                 "Failed to download torrent data for torrent ID: %d: %s", tid, e
             )
-            return tid, None
+            return None
 
     def _select_check_file(
         self,
@@ -314,7 +344,11 @@ class TorrentSearcher:
 
         Returns:
             Torrent ID if found, None otherwise.
+
+        Raises:
+            Exception: The last failed check, if no other torrent matched.
         """
+        failure = None
         for t_index, t in enumerate(torrents, 1):
             logger.debug(
                 "Checking torrent #%s/%s: ID %s",
@@ -326,12 +360,13 @@ class TorrentSearcher:
             try:
                 resp_files = await api.get_torrent_fdict(t.torrent_id)
             except Exception as e:
-                logger.exception(
+                logger.error(
                     "Failed to get torrent data for ID %s: %s. "
                     "Continuing with next torrent.",
                     t.torrent_id,
                     e,
                 )
+                failure = e
                 continue
 
             result = self._check_file_match(
@@ -340,6 +375,9 @@ class TorrentSearcher:
             if result is not None:
                 return result
 
+        # The one that could not be checked may be the match.
+        if failure is not None:
+            raise failure
         return None
 
     async def _match_by_download_verify(
@@ -370,10 +408,14 @@ class TorrentSearcher:
 
         Returns:
             Torrent ID if found, None otherwise.
+
+        Raises:
+            Exception: The last failed check, if no other torrent matched.
         """
         # Sort by total size similarity — closer to tsize first
         sorted_torrents = sorted(torrents, key=lambda t: abs(t.size - tsize))
 
+        failure = None
         for t_index, t in enumerate(sorted_torrents, 1):
             logger.debug(
                 "Fuzzy checking torrent #%s/%s: ID %s",
@@ -386,12 +428,13 @@ class TorrentSearcher:
             try:
                 approx_files = await api.get_torrent_fdict(t.torrent_id)
             except Exception as e:
-                logger.exception(
+                logger.error(
                     "Failed to get torrent data for ID %s: %s. "
                     "Continuing with next torrent.",
                     t.torrent_id,
                     e,
                 )
+                failure = e
                 continue
 
             approx_size = approx_files.get(check_file)
@@ -414,6 +457,7 @@ class TorrentSearcher:
                     t.torrent_id,
                     e,
                 )
+                failure = e
                 continue
 
             result = self._check_file_match(
@@ -422,6 +466,9 @@ class TorrentSearcher:
             if result is not None:
                 return result
 
+        # The one that could not be checked may be the match.
+        if failure is not None:
+            raise failure
         return None
 
     async def search_torrent_match(
@@ -466,6 +513,8 @@ class TorrentSearcher:
                     api=api,
                 )
                 hash_match = False
+                # A match is a result, even after a failed hash search.
+                search_success = search_success or tid is not None
             except Exception as e:
                 logger.error("Filename search failed: %s", e)
                 search_success = False
