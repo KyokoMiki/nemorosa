@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from itertools import groupby
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 import anyio
 import msgspec
@@ -666,7 +667,9 @@ class TorrentClient(ABC):
                 "Torrent %s filtered out: tracker not in check_trackers list",
                 torrent.name,
             )
-            logger.debug("Torrent trackers: %s", torrent.trackers)
+            # An announce URL holds the passkey.
+            hosts = [urlparse(url).hostname for url in torrent.trackers]
+            logger.debug("Torrent trackers: %s", hosts)
             logger.debug("Required trackers: %s", check_trackers_list)
             return False
 

@@ -3,7 +3,7 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from aiohttp import ClientSession
+from aiohttp import ClientSession, InvalidURL, TooManyRedirects
 from bs4 import BeautifulSoup
 
 from nemorosa.trackers import (
@@ -53,6 +53,36 @@ def ggn_spec() -> TrackerSpec:
         tracker_url="https://tracker.gazellegames.net",
         tracker_query="tracker.gazellegames.net",
     )
+
+
+# --- Tests for request errors ---
+
+
+class TestRequestErrors:
+    """Errors are logged, and a download link holds the authkey and passkey."""
+
+    @pytest.mark.parametrize("kind", ["timeout", "redirects", "invalid"])
+    async def test_no_keys_in_the_message(
+        self, mock_session: MagicMock, ggn_spec: TrackerSpec, kind: str
+    ) -> None:
+        """Should cut the query off a URL that an error quotes."""
+        api = GazelleGamesNet(
+            "https://gazellegames.net", spec=ggn_spec, session=mock_session
+        )
+        api.authkey, api.passkey = "AUTHKEY", "PASSKEY"
+        url = api.get_torrent_link(1)
+        error = {
+            "timeout": TimeoutError(f"Connection timeout to host {url}"),
+            "redirects": TooManyRedirects(MagicMock(real_url=url), ()),
+            "invalid": InvalidURL(url),
+        }[kind]
+        assert "PASSKEY" in str(error)
+        mock_session.get = MagicMock(side_effect=error)
+
+        with pytest.raises(Exception, match=type(error).__name__) as caught:
+            await api.download_torrent(1)
+
+        assert "KEY" not in str(caught.value)
 
 
 # --- Tests for GazelleBase.parse_file_list ---
