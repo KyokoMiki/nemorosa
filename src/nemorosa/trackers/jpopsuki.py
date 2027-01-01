@@ -97,8 +97,12 @@ class JPopSuki(GazelleParser):
 
         Returns:
             Mapping of filename to file size in bytes.
+
+        Raises:
+            InvalidCredentialsException: If the page is a login form.
         """
         soup = BeautifulSoup(html_content, "lxml")
+        self._raise_on_login_page(soup)
         detail_row = soup.select_one(f"tr#torrent_{torrent_id}")
         if not detail_row:
             logger.warning("Could not find detail row for torrent %s", torrent_id)

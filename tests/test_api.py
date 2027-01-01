@@ -1,19 +1,24 @@
 """Unit tests for API parsing logic."""
 
+from http.cookies import SimpleCookie
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import ClientSession
 from bs4 import BeautifulSoup
 
+from nemorosa.config import TargetSiteConfig
 from nemorosa.trackers import (
     GazelleGamesNet,
     GazelleJSONAPI,
     GazelleParser,
+    InvalidCredentialsException,
     TrackerSpec,
     UnsupportedTrackerError,
     get_api_instance,
+    registry,
 )
+from nemorosa.trackers.jpopsuki import JPopSuki
 
 pytestmark = pytest.mark.anyio
 
@@ -291,6 +296,101 @@ class TestGazelleParserParseResults:
 
 
 # --- Tests for session injection ---
+
+
+LOGIN_PAGE = '<form><input name="username"><input type="password"></form>'
+
+LIBBLE_ROWS = """
+<table>
+  <tr class="group_torrent groupid_1">
+    <td class="edition_info" colspan="10">Original Release</td>
+  </tr>
+  <tr class="group_torrent groupid_1">
+    <td colspan="4">
+      <a href="torrents.php?action=download&amp;id=99550&amp;torrent_pass=p">DL</a>
+    </td>
+    <td>12</td><td>9 years ago</td><td>240.71 MB</td>
+    <td>42</td><td>7</td><td>0</td>
+  </tr>
+</table>
+"""
+
+
+class TestLegacyGazelleLogin:
+    """Tests that a logged out session is an error, not an empty result."""
+
+    async def test_auth_rejects_cookie_without_a_name(
+        self, mock_session: MagicMock, test_spec: TrackerSpec
+    ) -> None:
+        """A bare value parses to no cookies at all."""
+        api = GazelleParser(
+            "https://libble.me",
+            spec=test_spec,
+            cookies=SimpleCookie("abc%2Bdef%3D%3D"),
+            session=mock_session,
+        )
+
+        with pytest.raises(InvalidCredentialsException, match="name=value"):
+            await api.auth()
+
+    async def test_malformed_cookie_skips_only_its_site(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """One unreadable cookie must not stop the other sites, or be logged."""
+        monkeypatch.setattr(registry, "_target_apis_instance", [])
+        monkeypatch.setattr(GazelleJSONAPI, "auth", AsyncMock())
+        sites = [
+            TargetSiteConfig(server="https://libble.me", cookie="secret/value=="),
+            TargetSiteConfig(server="https://redacted.sh", api_key="key"),
+        ]
+
+        await registry.init_api(sites)
+        connected = [api.server for api in registry.get_target_apis()]
+        await registry.cleanup_api()
+
+        assert connected == ["https://redacted.sh"]
+        assert "secret" not in caplog.text
+
+    async def test_auth_rejects_login_page(
+        self, mock_session: MagicMock, test_spec: TrackerSpec
+    ) -> None:
+        """The login page comes back with status 200."""
+        api = GazelleParser(
+            "https://libble.me",
+            spec=test_spec,
+            cookies=SimpleCookie("session=abc"),
+            session=mock_session,
+        )
+        api.request = AsyncMock(return_value=LOGIN_PAGE.encode())
+
+        with pytest.raises(InvalidCredentialsException, match="login page"):
+            await api.auth()
+
+    async def test_file_list_rejects_login_page(self) -> None:
+        """The session can end between a search and its file lists."""
+        api = get_api_instance("https://jpopsuki.eu")
+        try:
+            assert isinstance(api, JPopSuki)
+            with pytest.raises(InvalidCredentialsException, match="login page"):
+                api._parse_torrent_file_table(LOGIN_PAGE, 1)
+        finally:
+            await api.close()
+
+    async def test_auth_accepts_results_page(
+        self, mock_session: MagicMock, test_spec: TrackerSpec
+    ) -> None:
+        """A results page is a login that worked, and carries the passkey."""
+        api = GazelleParser(
+            "https://libble.me",
+            spec=test_spec,
+            cookies=SimpleCookie("session=abc"),
+            session=mock_session,
+        )
+        api.request = AsyncMock(return_value=LIBBLE_ROWS.encode())
+
+        await api.auth()
+
+        assert api.passkey == "p"
 
 
 class TestSessionInjection:

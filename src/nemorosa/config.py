@@ -427,7 +427,8 @@ target_site:
   - server: "https://orpheus.network"
     api_key: "your_api_key_here"
   - server: "https://dicmusic.com"
-    cookie: "your_cookie_here" # For sites that don't support API, use cookie instead
+    # For sites that don't support API, use cookie instead, as "name=value"
+    cookie: "session=your_cookie_here"
     # Optional: override link directory name (default: tracker URL hostname)
     # link_dir_override: "custom_name"
 """
