@@ -45,6 +45,9 @@ class TorrentSearcher:
 
         Returns:
             Torrent ID and matched torrent if found, (None, None) otherwise.
+
+        Raises:
+            Exception: The last failed lookup, if no other one found a match.
         """
         torrent_copy = Torrent.copy(torrent_object)
         target_source_flag = api.spec.source_flag
@@ -55,6 +58,7 @@ class TorrentSearcher:
         elif target_source_flag == "OPS":
             source_flags.add("APL")
 
+        failure = None
         for flag in source_flags:
             try:
                 torrent_copy.source = flag
@@ -69,7 +73,11 @@ class TorrentSearcher:
                     return result.torrent_id, torrent_copy
             except Exception as e:
                 logger.debug("Hash search failed for source '%s': %s", flag, e)
+                failure = e
 
+        # The torrent may be there under the hash that got no answer.
+        if failure is not None:
+            raise failure
         return None, None
 
     async def _search_with_fallback(
@@ -314,7 +322,11 @@ class TorrentSearcher:
 
         Returns:
             Torrent ID if found, None otherwise.
+
+        Raises:
+            Exception: The last failed check, if no other torrent matched.
         """
+        failure = None
         for t_index, t in enumerate(torrents, 1):
             logger.debug(
                 "Checking torrent #%s/%s: ID %s",
@@ -326,12 +338,13 @@ class TorrentSearcher:
             try:
                 resp_files = await api.get_torrent_fdict(t.torrent_id)
             except Exception as e:
-                logger.exception(
+                logger.error(
                     "Failed to get torrent data for ID %s: %s. "
                     "Continuing with next torrent.",
                     t.torrent_id,
                     e,
                 )
+                failure = e
                 continue
 
             result = self._check_file_match(
@@ -340,6 +353,9 @@ class TorrentSearcher:
             if result is not None:
                 return result
 
+        # The one that could not be checked may be the match.
+        if failure is not None:
+            raise failure
         return None
 
     async def _match_by_download_verify(
@@ -370,10 +386,14 @@ class TorrentSearcher:
 
         Returns:
             Torrent ID if found, None otherwise.
+
+        Raises:
+            Exception: The last failed check, if no other torrent matched.
         """
         # Sort by total size similarity — closer to tsize first
         sorted_torrents = sorted(torrents, key=lambda t: abs(t.size - tsize))
 
+        failure = None
         for t_index, t in enumerate(sorted_torrents, 1):
             logger.debug(
                 "Fuzzy checking torrent #%s/%s: ID %s",
@@ -386,12 +406,13 @@ class TorrentSearcher:
             try:
                 approx_files = await api.get_torrent_fdict(t.torrent_id)
             except Exception as e:
-                logger.exception(
+                logger.error(
                     "Failed to get torrent data for ID %s: %s. "
                     "Continuing with next torrent.",
                     t.torrent_id,
                     e,
                 )
+                failure = e
                 continue
 
             approx_size = approx_files.get(check_file)
@@ -414,6 +435,7 @@ class TorrentSearcher:
                     t.torrent_id,
                     e,
                 )
+                failure = e
                 continue
 
             result = self._check_file_match(
@@ -422,6 +444,9 @@ class TorrentSearcher:
             if result is not None:
                 return result
 
+        # The one that could not be checked may be the match.
+        if failure is not None:
+            raise failure
         return None
 
     async def search_torrent_match(
@@ -466,6 +491,8 @@ class TorrentSearcher:
                     api=api,
                 )
                 hash_match = False
+                # A match is a result, even after a failed hash search.
+                search_success = search_success or tid is not None
             except Exception as e:
                 logger.error("Filename search failed: %s", e)
                 search_success = False

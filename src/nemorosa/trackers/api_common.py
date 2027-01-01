@@ -89,6 +89,14 @@ class GazelleBase(ABC):
     _api_action_key: str = "action"
     _auth_action: str = "index"
 
+    # Errors that mean that the site does not have the torrent.
+    _not_found_errors: tuple[str, ...] = (
+        "bad parameters",
+        "bad hash parameter",
+        "bad id parameter",
+        "torrent not found",
+    )
+
     # Whether this tracker provides exact byte-level sizes from search
     # results and file lists. False means sizes are approximate (parsed
     # from human-readable strings like "154.66 MB").
@@ -155,22 +163,20 @@ class GazelleBase(ABC):
             torrent_id: The ID of the torrent to retrieve.
 
         Returns:
-            Mapping of filename to file size in bytes. Empty dict on error.
+            Mapping of filename to file size in bytes. Empty dict if the site
+            does not have the torrent.
+
+        Raises:
+            RequestException: If the lookup fails. That is no mismatch.
         """
         logger.debug("Getting torrent by id: %s", torrent_id)
-        try:
-            torrent_lookup = await self._get_torrent_data(torrent_id)
-        except Exception as e:
-            logger.error("Failed to get torrent by id %s. Error: %s", torrent_id, e)
-            return {}
-
+        torrent_lookup = await self._get_torrent_data(torrent_id)
         if torrent_lookup.get("status") != "success":
-            logger.error(
-                "Torrent lookup failed for id: %s. Status: %s",
-                torrent_id,
-                torrent_lookup.get("status"),
-            )
-            return {}
+            error = torrent_lookup.get(self.spec.error_key, "unknown error")
+            if error in self._not_found_errors:
+                logger.debug("No torrent found with id: %s", torrent_id)
+                return {}
+            raise RequestException(f"Lookup of torrent {torrent_id} failed: {error}")
 
         logger.debug("Torrent lookup successful for id: %s", torrent_id)
         torrent_data = torrent_lookup[self.spec.response_key]["torrent"]
@@ -314,7 +320,7 @@ class GazelleBase(ABC):
                 )
             else:
                 error = response.get(self.spec.error_key, "unknown error")
-                if error in ("bad parameters", "bad hash parameter"):
+                if error in self._not_found_errors:
                     logger.debug("No torrent found matching hash '%s'", torrent_hash)
                     return None
                 else:

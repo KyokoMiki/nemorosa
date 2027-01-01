@@ -653,6 +653,59 @@ class TestMatchByFileContent:
         assert tid == 202
 
 
+class TestFailedCheck:
+    """A candidate that could not be checked is not a mismatch."""
+
+    @pytest.mark.parametrize("precise", [True, False])
+    async def test_failed_file_list_is_not_finished(
+        self,
+        searcher: TorrentSearcher,
+        mock_api: MagicMock,
+        sample_torrent_details: ClientTorrentInfo,
+        precise: bool,
+    ) -> None:
+        """Should check the other candidates, and not call it a miss."""
+        mock_api.has_precise_sizes = precise
+        mock_api.search_torrent_by_filename = AsyncMock(
+            return_value=[
+                TorrentSearchResult(torrent_id=i, size=i, title="") for i in (1, 2)
+            ]
+        )
+        mock_api.get_torrent_fdict = AsyncMock(side_effect=[Exception("timeout"), {}])
+
+        result = await searcher.search_torrent_match(
+            sample_torrent_details, mock_api, None
+        )
+
+        assert mock_api.get_torrent_fdict.await_count == 2
+        assert result.torrent_id is None
+        assert result.search_success is False
+
+    async def test_failed_verification_download_is_not_finished(
+        self,
+        searcher: TorrentSearcher,
+        mock_api: MagicMock,
+        sample_torrent_details: ClientTorrentInfo,
+    ) -> None:
+        """Should not call it a miss when the sizes could not be verified."""
+        mock_api.has_precise_sizes = False
+        mock_api.search_torrent_by_filename = AsyncMock(
+            return_value=[TorrentSearchResult(torrent_id=1, size=1, title="")]
+        )
+        mock_api.get_torrent_fdict = AsyncMock(
+            return_value=sample_torrent_details.fdict
+        )
+        mock_api.download_torrent = AsyncMock(side_effect=Exception("HTTP 502"))
+
+        result = await searcher.search_torrent_match(
+            sample_torrent_details, mock_api, None
+        )
+
+        mock_api.download_torrent.assert_awaited()
+        assert result.torrent_id is None
+        assert result.search_success is False
+
+
 # --- Tests for search_torrent_match ---
 
 
@@ -753,7 +806,7 @@ class TestSearchTorrentMatch:
         sample_torrent: Torrent,
         sample_torrent_details: ClientTorrentInfo,
     ) -> None:
-        """Should find via filename but search_success stays False from hash error."""
+        """Should record a match that the filename search finds after an error."""
         mock_torrent = MagicMock(spec=Torrent)
         searcher.hash_based_search = AsyncMock(
             side_effect=Exception("Hash search error")
@@ -767,6 +820,25 @@ class TestSearchTorrentMatch:
         assert result.torrent_id == 101
         assert result.matched_torrent is mock_torrent
         assert result.hash_match is False
-        # search_success remains False because hash search failed
-        # (current implementation does not reset it on filename success)
+        assert result.search_success is True
+
+    async def test_failed_hash_lookup_is_not_finished(
+        self,
+        searcher: TorrentSearcher,
+        mock_api: MagicMock,
+        sample_torrent: Torrent,
+        sample_torrent_details: ClientTorrentInfo,
+    ) -> None:
+        """Should try every flag and the filename, and not call it a miss."""
+        mock_api.search_torrent_by_hash = AsyncMock(
+            side_effect=[Exception("timeout"), None, None]
+        )
+
+        result = await searcher.search_torrent_match(
+            sample_torrent_details, mock_api, sample_torrent
+        )
+
+        assert mock_api.search_torrent_by_hash.await_count == 3
+        mock_api.search_torrent_by_filename.assert_awaited()
+        assert result.torrent_id is None
         assert result.search_success is False

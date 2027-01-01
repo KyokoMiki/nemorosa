@@ -10,6 +10,7 @@ from nemorosa.trackers import (
     GazelleGamesNet,
     GazelleJSONAPI,
     GazelleParser,
+    RequestException,
     TrackerSpec,
     UnsupportedTrackerError,
     get_api_instance,
@@ -288,6 +289,49 @@ class TestGazelleParserParseResults:
         results = api.parse_search_results("<html><body></body></html>")
 
         assert results == []
+
+
+# --- Tests for lookups ---
+
+
+class TestLookupErrors:
+    """A miss is an answer, and an error is not."""
+
+    @pytest.fixture
+    def api(self, mock_session: MagicMock, test_spec: TrackerSpec) -> GazelleJSONAPI:
+        """Create an API whose answers each test sets."""
+        return GazelleJSONAPI(
+            "https://redacted.sh", spec=test_spec, session=mock_session
+        )
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            "bad parameters",
+            "bad hash parameter",
+            "bad id parameter",
+            "torrent not found",
+        ],
+    )
+    async def test_unknown_hash_is_a_miss(
+        self, api: GazelleJSONAPI, error: str
+    ) -> None:
+        """Should return None for what sites answer to an unknown hash."""
+        api.api = AsyncMock(return_value={"status": "failure", "error": error})
+        assert await api.search_torrent_by_hash("0" * 40) is None
+
+    async def test_deleted_torrent_has_no_files(self, api: GazelleJSONAPI) -> None:
+        """Should return no files when the site does not have the torrent."""
+        answer = {"status": "failure", "error": "bad id parameter"}
+        api.api = AsyncMock(return_value=answer)
+        assert await api.get_torrent_fdict(1) == {}
+
+    async def test_refused_file_list_raises(self, api: GazelleJSONAPI) -> None:
+        """Should not take a refusal for an empty file list."""
+        answer = {"status": "failure", "error": "unavailable"}
+        api.api = AsyncMock(return_value=answer)
+        with pytest.raises(RequestException, match="unavailable"):
+            await api.get_torrent_fdict(1)
 
 
 # --- Tests for session injection ---
