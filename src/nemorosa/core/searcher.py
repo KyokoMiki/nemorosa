@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 # Constants
 MAX_SEARCH_RESULTS = 20
 
+# Flags that a site used under an earlier name, and still accepts.
+LEGACY_SOURCE_FLAGS = {"RED": ("PTH",), "OPS": ("APL",)}
+
 
 class TorrentSearcher:
     """Stateless torrent search coordinator.
@@ -49,11 +52,14 @@ class TorrentSearcher:
         torrent_copy = Torrent.copy(torrent_object)
         target_source_flag = api.spec.source_flag
 
-        source_flags = {target_source_flag, ""}
-        if target_source_flag == "RED":
-            source_flags.add("PTH")
-        elif target_source_flag == "OPS":
-            source_flags.add("APL")
+        # Likeliest first, because each lookup is a request. None removes the
+        # key, as in torrents older than the flags. An empty flag would leave an
+        # empty key behind, which changes the hash.
+        source_flags = [
+            target_source_flag,
+            *LEGACY_SOURCE_FLAGS.get(target_source_flag, ()),
+            None,
+        ]
 
         for flag in source_flags:
             try:
@@ -68,7 +74,7 @@ class TorrentSearcher:
                     torrent_copy.trackers = [api.announce]
                     return result.torrent_id, torrent_copy
             except Exception as e:
-                logger.debug("Hash search failed for source '%s': %s", flag, e)
+                logger.debug("Hash search failed for source %r: %s", flag, e)
 
         return None, None
 
