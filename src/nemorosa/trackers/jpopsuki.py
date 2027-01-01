@@ -70,17 +70,14 @@ class JPopSuki(GazelleParser):
             torrent_id: The ID of the torrent to retrieve.
 
         Returns:
-            Mapping of filename to file size in bytes. Empty dict on error.
+            Mapping of filename to file size in bytes. Empty dict if the page
+            does not show the torrent.
+
+        Raises:
+            RequestException: If the request fails. That is no mismatch.
         """
         logger.debug("Getting torrent file list by id: %s", torrent_id)
-        try:
-            content = await self.request(
-                "torrents.php", params={"torrentid": torrent_id}
-            )
-        except Exception as e:
-            logger.error("Failed to get torrent page for id %s: %s", torrent_id, e)
-            return {}
-
+        content = await self.request("torrents.php", params={"torrentid": torrent_id})
         return self._parse_torrent_file_table(content, torrent_id)
 
     def _parse_torrent_file_table(
