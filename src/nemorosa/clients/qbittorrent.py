@@ -8,6 +8,7 @@ import posixpath
 import time
 from typing import TYPE_CHECKING
 
+import anyio
 import qbittorrentapi
 from anyio import Path
 from asyncer import asyncify
@@ -27,6 +28,9 @@ from .client_common import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Mapping
+    from typing import Any
+
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
     from nemorosa.config import DownloaderConfig
@@ -103,6 +107,77 @@ _QBITTORRENT_FIELD_SPECS = {
 }
 
 
+class SyncSnapshot:
+    """What sync/maindata has said about the torrents in the client so far.
+
+    The first answer holds every torrent and the ones after it only what changed,
+    down to the single field. So each answer is merged into what is already known,
+    and a field that an answer leaves out has kept its value.
+    """
+
+    def __init__(self) -> None:
+        self.rid = 0
+        self.names: dict[str, str] = {}
+        self.states: dict[str, TorrentState] = {}
+        # Tracker URL to the hashes of the torrents that announce to it
+        self.trackers: dict[str, set[str]] = {}
+
+    def apply(self, maindata: "Mapping[str, Any]") -> None:
+        """Merge one answer from sync/maindata.
+
+        Args:
+            maindata: The answer, holding every torrent or only the changes.
+        """
+        # A restarted client or a dropped session starts over with everything.
+        if maindata.get("full_update"):
+            self.names.clear()
+            self.states.clear()
+            self.trackers.clear()
+            logger.debug(
+                "qBittorrent sent its full list, %s torrents",
+                len(maindata.get("torrents", {})),
+            )
+
+        for torrent_hash in maindata.get("torrents_removed", ()):
+            self.names.pop(torrent_hash, None)
+            self.states.pop(torrent_hash, None)
+        for torrent_hash, changed in maindata.get("torrents", {}).items():
+            if "name" in changed:
+                self.names[torrent_hash] = changed["name"]
+            if "state" in changed:
+                self.states[torrent_hash] = QBITTORRENT_STATE_MAPPING.get(
+                    changed["state"], TorrentState.UNKNOWN
+                )
+
+        for url in maindata.get("trackers_removed", ()):
+            self.trackers.pop(url, None)
+        for url, torrent_hashes in maindata.get("trackers", {}).items():
+            self.trackers[url] = set(torrent_hashes)
+
+        self.rid = int(maindata.get("rid", self.rid))
+
+    def trackers_holding(
+        self, name: str, target_trackers: "Collection[str]"
+    ) -> set[str]:
+        """Return the target trackers that have a torrent with this name.
+
+        Args:
+            name: Content name to look for.
+            target_trackers: Target tracker names, each part of a tracker URL.
+
+        Returns:
+            The target trackers that hold it.
+        """
+        same_name = {h for h, known in self.names.items() if known == name}
+        return {
+            target
+            for url, torrent_hashes in self.trackers.items()
+            if not same_name.isdisjoint(torrent_hashes)
+            for target in target_trackers
+            if target in url
+        }
+
+
 class QBittorrentClient(TorrentClient):
     """qBittorrent torrent client implementation."""
 
@@ -133,9 +208,11 @@ class QBittorrentClient(TorrentClient):
         ):
             self.client.auth_log_in()
 
-        # Initialize sync state for incremental updates
-        self._last_rid = 0
-        self._torrent_states_cache: dict[str, TorrentState] = {}
+        # qBittorrent counts the answers per session, and this client is one
+        # session. Everything that syncs therefore shares one snapshot, and takes
+        # turns: two counts would each make the other start over with a full list.
+        self._snapshot = SyncSnapshot()
+        self._sync_lock = anyio.Lock()
 
         # Use the field specifications constant
         self.field_config = _QBITTORRENT_FIELD_SPECS
@@ -234,53 +311,41 @@ class QBittorrentClient(TorrentClient):
         if not torrent_hashes:
             return {}
 
-        try:
-            # Use qBittorrent's sync API for efficient monitoring
-            # This returns only changed data since last request using RID
-            maindata = await asyncify(self.client.sync_maindata)(rid=self._last_rid)
+        states = (await self._sync()).states
+        return {h: states[h] for h in torrent_hashes if h in states}
 
-            # Update RID for next incremental request
-            new_rid = maindata.get("rid", self._last_rid)
-            if isinstance(new_rid, int | str):
-                self._last_rid = int(new_rid)
+    async def get_existing_trackers(
+        self, name: str, target_trackers: set[str]
+    ) -> set[str]:
+        """Return the target trackers that have a torrent with this name.
 
-            # Extract torrents data from sync response
-            torrents_data = maindata.get("torrents", {})
+        qBittorrent builds a full torrent list on the thread that also serves its
+        WebUI, so with a large library each one blocks every other request for
+        seconds. This asks only for what changed since the last time.
 
-            # Ensure torrents_data is a dictionary
-            if not isinstance(torrents_data, dict):
-                logger.warning(
-                    "Unexpected torrents data format from qBittorrent sync API"
+        Args:
+            name (str): Content name to look for.
+            target_trackers (set[str]): Target tracker names.
+
+        Returns:
+            set[str]: The target trackers that hold it.
+        """
+        return (await self._sync()).trackers_holding(name, target_trackers)
+
+    async def _sync(self) -> SyncSnapshot:
+        """Bring the snapshot up to date and return it.
+
+        Returns:
+            SyncSnapshot: The snapshot, as last known if qBittorrent did not answer.
+        """
+        async with self._sync_lock:
+            try:
+                self._snapshot.apply(
+                    await asyncify(self.client.sync_maindata)(rid=self._snapshot.rid)
                 )
-                return {}
-
-            # Update cache with new data from torrents_data
-            for torrent_hash, torrent_info in torrents_data.items():
-                if isinstance(torrent_info, dict):
-                    state_str = torrent_info.get("state", "unknown")
-                    if isinstance(state_str, str):
-                        state = QBITTORRENT_STATE_MAPPING.get(
-                            state_str, TorrentState.UNKNOWN
-                        )
-                        self._torrent_states_cache[torrent_hash] = state
-
-            # Return cached states for requested torrents
-            return {
-                h: self._torrent_states_cache[h]
-                for h in torrent_hashes
-                if h in self._torrent_states_cache
-            }
-
-        except Exception as e:
-            logger.error(
-                "Error getting torrent states for monitoring from qBittorrent: %s", e
-            )
-            # On error, fall back to cached states for requested torrents
-            return {
-                h: self._torrent_states_cache[h]
-                for h in torrent_hashes
-                if h in self._torrent_states_cache
-            }
+            except Exception as e:
+                logger.error("Error syncing torrents from qBittorrent: %s", e)
+            return self._snapshot
 
     # endregion
 
@@ -659,8 +724,7 @@ class QBittorrentClient(TorrentClient):
         just changes. Useful when the sync state gets out of sync or when
         starting fresh monitoring.
         """
-        self._last_rid = 0
-        self._torrent_states_cache.clear()
+        self._snapshot = SyncSnapshot()
         logger.debug("Reset qBittorrent sync state")
 
     # endregion
