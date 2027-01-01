@@ -155,6 +155,10 @@ class TorrentSearcher:
             return tid, False
 
         # Handle cases with too many results
+        narrowed = len(torrents) > MAX_SEARCH_RESULTS and not api.has_exact_search_sizes
+        if narrowed:
+            torrents = [t for t in torrents if is_size_approx_equal(t.size, tsize)]
+            logger.debug("Narrowed by approximate size to %d result(s)", len(torrents))
         if len(torrents) > MAX_SEARCH_RESULTS:
             logger.warning(
                 "Too many results found for file '%s' (%s). Skipping.",
@@ -195,7 +199,9 @@ class TorrentSearcher:
             return tid, False
 
         logger.debug("No more results for file '%s'", fname)
-        if is_music_file(fname):
+        # The size drops a release that only adds a file, so after that the next
+        # filename still gets its turn.
+        if is_music_file(fname) and not narrowed:
             logger.debug("Stopping search as music file match is not found")
             return None, False
 

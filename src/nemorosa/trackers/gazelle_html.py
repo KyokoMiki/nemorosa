@@ -28,6 +28,9 @@ class GazelleParser(GazelleBase):
     # Subclasses can override if the table layout differs.
     _size_column_index = 4
 
+    # The results page shows sizes like "240.71 MB".
+    has_exact_search_sizes = False
+
     def __init__(
         self,
         server: str,
