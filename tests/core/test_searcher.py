@@ -197,6 +197,61 @@ class TestFilenameSearch:
         assert tid is None
         assert matched is None
 
+    @pytest.mark.parametrize(("exact_sizes", "expected"), [(False, 7), (True, None)])
+    async def test_many_results_narrowed_by_rounded_size(
+        self,
+        searcher: TorrentSearcher,
+        mock_api: MagicMock,
+        exact_sizes: bool,
+        expected: int | None,
+    ) -> None:
+        """Rounded sizes narrow a long list; exact ones have already missed."""
+        name, size = "01 - Track.flac", 30_000_000
+        mock_api.has_exact_search_sizes = exact_sizes
+        mock_api.search_torrent_by_filename = AsyncMock(
+            return_value=[
+                TorrentSearchResult(
+                    torrent_id=i,
+                    size=size + 1000 if i == 7 else size * (i + 2),
+                    title=f"Torrent {i}",
+                )
+                for i in range(30)
+            ]
+        )
+        mock_api.get_torrent_fdict = AsyncMock(return_value={name: size})
+
+        with patch("nemorosa.core.searcher.config") as mock_config:
+            mock_config.cfg.linking.enable_linking = False
+            tid, _ = await searcher.filename_search(
+                fdict={name: size}, tsize=size, api=mock_api
+            )
+
+        assert tid == expected
+        assert mock_api.get_torrent_fdict.await_count == (0 if exact_sizes else 1)
+
+    async def test_narrowed_list_does_not_end_the_search(
+        self, searcher: TorrentSearcher, mock_api: MagicMock
+    ) -> None:
+        """A match with an extra cover has another size, so try the next name."""
+        fdict = {"01 - Common Name.flac": 30_000_000, "02 - Rare.flac": 20_000_000}
+        many = [
+            TorrentSearchResult(torrent_id=i, size=i, title="") for i in range(1, 31)
+        ]
+        match = TorrentSearchResult(torrent_id=777, size=80_000_000, title="")
+        mock_api.has_exact_search_sizes = False
+        mock_api.search_torrent_by_filename = AsyncMock(side_effect=[many, [match]])
+        mock_api.get_torrent_fdict = AsyncMock(
+            return_value=fdict | {"cover.jpg": 30_000_000}
+        )
+
+        with patch("nemorosa.core.searcher.config") as mock_config:
+            mock_config.cfg.linking.enable_linking = True
+            tid, _ = await searcher.filename_search(
+                fdict=fdict, tsize=50_000_000, api=mock_api
+            )
+
+        assert tid == 777
+
     async def test_download_failure_returns_tid_with_none_torrent(
         self, searcher: TorrentSearcher, mock_api: MagicMock
     ) -> None:

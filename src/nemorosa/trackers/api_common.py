@@ -94,6 +94,10 @@ class GazelleBase(ABC):
     # from human-readable strings like "154.66 MB").
     has_precise_sizes: bool = True
 
+    # Whether the total sizes in search results are exact byte counts. False
+    # means they are rounded, so they can narrow candidates but not match one.
+    has_exact_search_sizes: bool = True
+
     def __init__(
         self,
         server: str,

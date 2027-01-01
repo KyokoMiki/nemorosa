@@ -15,6 +15,7 @@ from .gazelle_games import GazelleGamesNet
 from .gazelle_html import GazelleParser
 from .gazelle_json import GazelleJSONAPI
 from .jpopsuki import JPopSuki
+from .libble import Libble
 
 # Type alias for API instance types
 GazelleAPI: TypeAlias = GazelleJSONAPI | GazelleParser | GazelleGamesNet | JPopSuki
@@ -68,7 +69,7 @@ TRACKER_REGISTRY: dict[str, tuple[type[GazelleAPI], TrackerSpec]] = {
         ),
     ),
     "https://libble.me": (
-        GazelleParser,
+        Libble,
         TrackerSpec(
             rate_limit_max_requests=2,
             rate_limit_period=10.0,
