@@ -2,7 +2,6 @@
 
 from http.cookies import SimpleCookie
 
-import msgspec
 from aiohttp import ClientSession
 
 from nemorosa import logger
@@ -10,6 +9,7 @@ from nemorosa import logger
 from .api_common import (
     AuthMethod,
     GazelleBase,
+    RequestException,
     TorrentSearchResult,
     TrackerSpec,
 )
@@ -46,16 +46,12 @@ class GazelleJSONAPI(GazelleBase):
         params = {"filelist": filename}
         try:
             response = await self.api("browse", **params)
-            # Log API response status
+            # An error taken for an empty result is recorded as a finished
+            # search, and the torrent is never searched again.
             if response.get("status") != "success":
-                logger.warning(
-                    "API failure for file '%s': %s",
-                    filename,
-                    msgspec.json.encode(response).decode(),
-                )
-                return []
-            else:
-                logger.debug("API search successful for file '%s'", filename)
+                error = response.get(self.spec.error_key, "unknown error")
+                raise RequestException(f"Search failed: {error}")
+            logger.debug("API search successful for file '%s'", filename)
 
             # Process search results
             results = []

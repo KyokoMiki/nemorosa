@@ -4,7 +4,6 @@ from html import unescape
 from http.cookies import SimpleCookie
 from typing import Any
 
-import msgspec
 from aiohttp import ClientSession
 from torf import Torrent
 
@@ -92,6 +91,9 @@ class GazelleGamesNet(GazelleBase):
 
         Returns:
             list[TorrentSearchResult]: List containing torrent information.
+
+        Raises:
+            RequestException: If the API refuses the search.
         """
         try:
             json_response = await self.api(
@@ -103,10 +105,7 @@ class GazelleGamesNet(GazelleBase):
 
             if json_response.get("status") != "success":
                 error_msg = json_response.get("error", "unknown error")
-                logger.warning(
-                    "GGN API search failed for '%s': %s", filename, error_msg
-                )
-                return []
+                raise RequestException(f"Search failed: {error_msg}")
 
             response_data = json_response.get("response", {})
             results = []
@@ -138,12 +137,9 @@ class GazelleGamesNet(GazelleBase):
                 "Filename search for '%s': found %d torrent(s)", filename, len(results)
             )
             return results
-        except (RequestException, ValueError, msgspec.DecodeError) as e:
-            logger.error("GGN API search error for '%s': %s", filename, e)
-            return []
         except Exception as e:
-            logger.error("GGN API search unexpected error for '%s': %s", filename, e)
-            return []
+            logger.error("GGN API search error for '%s': %s", filename, e)
+            raise
 
     def parse_file_list(self, file_list_str: list[dict[str, Any]]) -> dict[str, int]:
         """Parse the file list from a torrent object.
