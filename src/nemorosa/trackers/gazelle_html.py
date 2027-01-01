@@ -12,6 +12,7 @@ from nemorosa import logger
 
 from .api_common import (
     GazelleBase,
+    InvalidCredentialsException,
     RequestException,
     TorrentSearchResult,
     TrackerSpec,
@@ -37,6 +38,7 @@ class GazelleParser(GazelleBase):
         session: ClientSession | None = None,
     ) -> None:
         super().__init__(server, spec, session=session)
+        self._has_cookies = bool(cookies)
 
         if cookies:
             self.client.cookie_jar.update_cookies(cookies)
@@ -49,8 +51,15 @@ class GazelleParser(GazelleBase):
         """Get authkey and passkey from server by performing a blank search.
 
         Raises:
-            RequestException: If authentication fails.
+            InvalidCredentialsException: If no cookie was parsed from the
+                config, or the server answers with its login page.
+            RequestException: If authentication fails for other reasons.
         """
+        if not self._has_cookies:
+            raise InvalidCredentialsException(
+                'No cookies provided. "cookie" must be in the form "name=value", '
+                'for example "session=..."'
+            )
         try:
             await self.search_torrent_by_filename("")
         except RequestException as e:
@@ -78,6 +87,24 @@ class GazelleParser(GazelleBase):
         )
         return torrents
 
+    def _raise_on_login_page(self, soup: BeautifulSoup) -> None:
+        """Raise if a page is the login form.
+
+        A logged out session is redirected to it with status 200. It holds no
+        torrents, so it would pass for an empty result and be recorded as a
+        finished search.
+
+        Args:
+            soup: The parsed page.
+
+        Raises:
+            InvalidCredentialsException: If the page is a login form.
+        """
+        if soup.select_one('input[type="password"]'):
+            raise InvalidCredentialsException(
+                f"{self.server} returned its login page (invalid or expired cookie)"
+            )
+
     def parse_search_results(
         self, html_content: bytes | str
     ) -> list[TorrentSearchResult]:
@@ -88,8 +115,13 @@ class GazelleParser(GazelleBase):
 
         Returns:
             list[TorrentSearchResult]: List of parsed torrent information.
+
+        Raises:
+            InvalidCredentialsException: If the page is a login form.
         """
         soup = BeautifulSoup(html_content, "lxml")
+
+        self._raise_on_login_page(soup)
 
         # Find all torrents under albums
         torrent_rows = soup.select(self._torrent_row_selector)

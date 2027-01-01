@@ -476,13 +476,15 @@ For legacy Gazelle trackers that don't support API keys using cookie authenticat
 ```yaml
 target_site:
   - server: "https://dicmusic.com"
-    cookie: "your_cookie_here"
+    cookie: "session=your_cookie_here"
   - server: "https://libble.me"
-    cookie: "your_cookie_here"
+    cookie: "session=your_cookie_here"
   - server: "https://lztr.me"
-    cookie: "your_cookie_here"
+    cookie: "session=your_cookie_here"
   - server: "https://bemaniso.ws"
-    cookie: "your_cookie_here"
+    cookie: "session=your_cookie_here"
   - server: "https://jpopsuki.eu"
-    cookie: "your_cookie_here"
+    cookie: "session=your_cookie_here"
 ```
+
+`cookie` takes `name=value`, as the browser stores it. A value without its name is not sent at all, so the site is skipped with an error at startup.

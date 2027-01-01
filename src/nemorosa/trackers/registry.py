@@ -2,7 +2,7 @@
 
 from collections.abc import Collection
 from contextlib import suppress
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from typing import TypeAlias
 
 import anyio
@@ -164,7 +164,16 @@ async def init_api(target_sites: list[TargetSiteConfig]) -> None:
 
         for i, site in enumerate(target_sites):
             # Parse cookie string to SimpleCookie if present
-            site_cookies = SimpleCookie(site.cookie) if site.cookie else None
+            try:
+                site_cookies = SimpleCookie(site.cookie) if site.cookie else None
+            except CookieError:
+                # The exception text quotes the cookie, so it stays out of the log.
+                logger.error(
+                    'Skipping target site %s: "cookie" must be in the form '
+                    '"name=value", for example "session=..."',
+                    site.server,
+                )
+                continue
 
             logger.debug(
                 "Connecting to target site %s/%s: %s",
