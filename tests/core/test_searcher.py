@@ -653,6 +653,59 @@ class TestMatchByFileContent:
         assert tid == 202
 
 
+class TestFailedCheck:
+    """A candidate that could not be checked is not a mismatch."""
+
+    @pytest.mark.parametrize("precise", [True, False])
+    async def test_failed_file_list_is_not_finished(
+        self,
+        searcher: TorrentSearcher,
+        mock_api: MagicMock,
+        sample_torrent_details: ClientTorrentInfo,
+        precise: bool,
+    ) -> None:
+        """Should check the other candidates, and not call it a miss."""
+        mock_api.has_precise_sizes = precise
+        mock_api.search_torrent_by_filename = AsyncMock(
+            return_value=[
+                TorrentSearchResult(torrent_id=i, size=i, title="") for i in (1, 2)
+            ]
+        )
+        mock_api.get_torrent_fdict = AsyncMock(side_effect=[Exception("timeout"), {}])
+
+        result = await searcher.search_torrent_match(
+            sample_torrent_details, mock_api, None
+        )
+
+        assert mock_api.get_torrent_fdict.await_count == 2
+        assert result.torrent_id is None
+        assert result.search_success is False
+
+    async def test_failed_verification_download_is_not_finished(
+        self,
+        searcher: TorrentSearcher,
+        mock_api: MagicMock,
+        sample_torrent_details: ClientTorrentInfo,
+    ) -> None:
+        """Should not call it a miss when the sizes could not be verified."""
+        mock_api.has_precise_sizes = False
+        mock_api.search_torrent_by_filename = AsyncMock(
+            return_value=[TorrentSearchResult(torrent_id=1, size=1, title="")]
+        )
+        mock_api.get_torrent_fdict = AsyncMock(
+            return_value=sample_torrent_details.fdict
+        )
+        mock_api.download_torrent = AsyncMock(side_effect=Exception("HTTP 502"))
+
+        result = await searcher.search_torrent_match(
+            sample_torrent_details, mock_api, None
+        )
+
+        mock_api.download_torrent.assert_awaited()
+        assert result.torrent_id is None
+        assert result.search_success is False
+
+
 # --- Tests for search_torrent_match ---
 
 
