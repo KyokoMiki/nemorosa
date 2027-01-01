@@ -6,6 +6,7 @@ torrent site API implementations.
 """
 
 import logging
+import re
 from abc import ABC, abstractmethod
 from enum import StrEnum
 from html import unescape
@@ -50,6 +51,16 @@ _auth_retry = retry(
     retry=retry_if_exception_type(RequestException),
     reraise=True,
 )
+
+
+def _describe(error: Exception) -> str:
+    """Describe an error for the log, without the keys that a URL may hold.
+
+    Some errors quote the URL, and a download link holds the authkey and the
+    passkey. The type is named because a timeout has no text of its own.
+    """
+    text = re.sub(r"\?[^\s'\")]*", "?...", str(error))
+    return f"{type(error).__name__}: {text}" if text else type(error).__name__
 
 
 class TorrentSearchResult(msgspec.Struct):
@@ -392,10 +403,10 @@ class GazelleBase(ABC):
             except TooManyRedirects as e:
                 # Too many redirects usually means invalid/expired cookies
                 raise InvalidCredentialsException(
-                    f"Too many redirects (likely invalid cookies): {e}"
+                    f"Too many redirects (likely invalid cookies): {_describe(e)}"
                 ) from e
             except Exception as e:
-                raise RequestException(f"Request error: {e}") from e
+                raise RequestException(f"Request error: {_describe(e)}") from e
 
             if status != 200 and check_status_code:
                 logger.debug("Status of request is %s. Aborting...", status)
