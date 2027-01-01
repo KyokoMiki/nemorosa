@@ -572,6 +572,29 @@ class TorrentClient(ABC):
 
         return torrents
 
+    async def get_existing_trackers(
+        self, name: str, target_trackers: set[str]
+    ) -> set[str]:
+        """Return the target trackers that have a torrent with this name.
+
+        Lists every torrent. A client that can answer for less should override it.
+
+        Args:
+            name (str): Content name to look for.
+            target_trackers (set[str]): Target tracker names.
+
+        Returns:
+            set[str]: The target trackers that hold it.
+        """
+        return {
+            target_tracker
+            for torrent in await self.get_torrents(fields=["name", "trackers"])
+            if torrent.name == name
+            for target_tracker in target_trackers
+            for tracker_url in torrent.trackers
+            if target_tracker in tracker_url
+        }
+
     async def get_single_torrent(
         self, infohash: str, target_trackers: set[str]
     ) -> ClientTorrentInfo | None:
@@ -619,15 +642,9 @@ class TorrentClient(ABC):
 
             # Collect which target trackers this content already exists on
             # (by checking all torrents with the same content name)
-            all_torrents = await self.get_torrents(fields=["name", "trackers"])
-            existing_trackers = {
-                target_tracker
-                for torrent in all_torrents
-                if torrent.name == target_torrent.name
-                for target_tracker in target_trackers
-                for tracker_url in torrent.trackers
-                if target_tracker in tracker_url
-            }
+            existing_trackers = await self.get_existing_trackers(
+                target_torrent.name, target_trackers
+            )
 
             # Return torrent info with existing_trackers
             return ClientTorrentInfo(
