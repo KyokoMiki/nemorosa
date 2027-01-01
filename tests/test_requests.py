@@ -1,6 +1,7 @@
 """Unit tests for how requests are repeated on the JSON sites."""
 
 import json
+import math
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -14,6 +15,7 @@ from nemorosa.trackers import (
     get_api_instance,
 )
 from nemorosa.trackers.api_common import RateLimitedException
+from nemorosa.trackers.orpheus import OrpheusAPI
 
 pytestmark = pytest.mark.anyio
 
@@ -67,6 +69,9 @@ async def api(monkeypatch: pytest.MonkeyPatch, server: str):
     monkeypatch.setattr(instance, "_rate_limiter", AsyncMock())
     monkeypatch.setattr(instance.client, "get", MagicMock())
     monkeypatch.setattr(api_common.anyio, "sleep", AsyncMock())
+    if isinstance(instance, OrpheusAPI):
+        # These tests are not about the budget, so leave its catalog out.
+        instance._catalog_expires = math.inf
     yield instance
     await instance.close()
 
@@ -83,7 +88,9 @@ class TestRateLimit:
         limited = failure(429, "Rate limit exceeded", Retry_After="7")
         answer(api, limited, ok(BROWSE))
         assert len(await api.search_torrent_by_filename("a.flac")) == 1
-        api_common.anyio.sleep.assert_awaited_once_with(7.0)  # type: ignore[attr-defined]
+        # Orpheus waits a little longer after this one.
+        first = api_common.anyio.sleep.await_args_list[0]  # type: ignore[attr-defined]
+        assert first.args == (7.0,)
 
     @pytest.mark.parametrize("headers", [{}, {"Retry_After": "3600"}])
     async def test_gives_up_on_a_quota(
