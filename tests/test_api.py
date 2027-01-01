@@ -290,6 +290,36 @@ class TestGazelleParserParseResults:
         assert results == []
 
 
+# --- Tests for lookups ---
+
+
+class TestLookupErrors:
+    """A miss is an answer, and an error is not."""
+
+    @pytest.fixture
+    def api(self, mock_session: MagicMock, test_spec: TrackerSpec) -> GazelleJSONAPI:
+        """Create an API whose answers each test sets."""
+        return GazelleJSONAPI(
+            "https://redacted.sh", spec=test_spec, session=mock_session
+        )
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            "bad parameters",
+            "bad hash parameter",
+            "bad id parameter",
+            "torrent not found",
+        ],
+    )
+    async def test_unknown_hash_is_a_miss(
+        self, api: GazelleJSONAPI, error: str
+    ) -> None:
+        """Should return None for what sites answer to an unknown hash."""
+        api.api = AsyncMock(return_value={"status": "failure", "error": error})
+        assert await api.search_torrent_by_hash("0" * 40) is None
+
+
 # --- Tests for session injection ---
 
 
