@@ -112,7 +112,7 @@ class GazelleBase(ABC):
     _auth_action: str = "index"
 
     # A longer wait means a quota rather than a burst, so give up instead.
-    _max_rate_limit_wait: float = 60.0
+    _max_rate_limit_wait: float = 120.0
     _request_attempts: int = 3
 
     # Seconds to wait after a failed connection, times the failures so far.
