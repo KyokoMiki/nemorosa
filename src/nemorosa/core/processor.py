@@ -3,6 +3,7 @@
 import posixpath
 from typing import TYPE_CHECKING
 
+import anyio
 from torf import Torrent
 
 from nemorosa import config, logger
@@ -47,6 +48,10 @@ if TYPE_CHECKING:
     from nemorosa.notifier import Notifier
     from nemorosa.trackers import GazelleAPI
 
+# A torrent that downloads and cannot be injected, usually because the client
+# holds it already, would be downloaded again on every run.
+FAILED_INJECTION_WAIT = 24 * 60 * 60
+
 
 class NemorosaCore:
     """Orchestrator for torrent processing and cross-seeding operations."""
@@ -75,6 +80,7 @@ class NemorosaCore:
         self.target_apis = target_apis
         self.notifier = notifier
         self.stats = ProcessorStats()
+        self._no_retry_before: dict[tuple[str, str, str], float] = {}
 
     async def _search_torrent_by_filename_in_client(
         self, torrent_fdict: dict[str, int]
@@ -398,7 +404,15 @@ class NemorosaCore:
             logger.info("Found %d undownloaded torrents", len(undownloaded_torrents))
 
             for undownloaded in undownloaded_torrents:
-                if undownloaded.site_host in skipped_sites:
+                key = (
+                    undownloaded.client_key,
+                    undownloaded.local_torrent_hash,
+                    undownloaded.site_host,
+                )
+                if (
+                    undownloaded.site_host in skipped_sites
+                    or self._no_retry_before.get(key, 0.0) > anyio.current_time()
+                ):
                     continue
 
                 retry_stats.attempted += 1
@@ -447,6 +461,10 @@ class NemorosaCore:
                         continue
 
                     matched_torrent = await api_instance.download_torrent(torrent_id)
+                    # Taken back below when the injection succeeds.
+                    self._no_retry_before[key] = (
+                        anyio.current_time() + FAILED_INJECTION_WAIT
+                    )
 
                     success = await self.injector.inject_matched_torrent(
                         owning_client,
@@ -456,6 +474,7 @@ class NemorosaCore:
                         hash_match=False,
                     )
                     if success:
+                        self._no_retry_before.pop(key, None)
                         retry_stats.successful += 1
                         retry_stats.removed += 1
 

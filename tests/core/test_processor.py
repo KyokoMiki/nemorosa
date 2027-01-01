@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from torf import Torrent
 
+from nemorosa.clients import TorrentConflictError
 from nemorosa.clients.client_common import ClientTorrentInfo
 from nemorosa.core.injector import TorrentInjector
 from nemorosa.core.models import SearchMatchResult
@@ -294,3 +295,14 @@ class TestRetryUndownloaded:
         await core.retry_undownloaded_torrents()
 
         assert sites["libble.me"].download_torrent.await_count == 2
+
+    async def test_failed_injection_is_not_downloaded_again_soon(
+        self, core: NemorosaCore, sites: dict
+    ) -> None:
+        core.injector.inject_matched_torrent.side_effect = TorrentConflictError("held")
+
+        await core.retry_undownloaded_torrents()
+        await core.retry_undownloaded_torrents()
+
+        assert sites["libble.me"].download_torrent.await_count == 3
+        assert sites["redacted.sh"].download_torrent.await_count == 1
