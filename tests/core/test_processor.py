@@ -5,12 +5,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from torf import Torrent
 
+from nemorosa.clients import TorrentConflictError
 from nemorosa.clients.client_common import ClientTorrentInfo
 from nemorosa.core.injector import TorrentInjector
 from nemorosa.core.models import SearchMatchResult
 from nemorosa.core.processor import NemorosaCore
 from nemorosa.core.searcher import TorrentSearcher
-from nemorosa.db import NemorosaDatabase
+from nemorosa.db import NemorosaDatabase, ScanResult
+from nemorosa.trackers import ConnectionFailedException, RateLimitedException
 
 pytestmark = pytest.mark.anyio
 
@@ -230,3 +232,77 @@ class TestProcessTorrentSearch:
 
         assert success is False
         assert tid is None
+
+
+# --- Tests for retry_undownloaded_torrents ---
+
+
+class TestRetryUndownloaded:
+    """Tests for the run that downloads what a search could not."""
+
+    @pytest.fixture
+    def sites(self, core: NemorosaCore, mock_torrent_client: MagicMock) -> dict:
+        """Three waiting matches on libble.me and one on redacted.sh."""
+        mock_torrent_client.client_key = "qbt"
+        mock_torrent_client.get_torrent_info = AsyncMock()
+        apis = {}
+        for host in ("libble.me", "redacted.sh"):
+            api = MagicMock(site_host=host)
+            api.download_torrent = AsyncMock()
+            apis[host] = api
+        core.target_apis = list(apis.values())
+        core.injector = MagicMock(spec=TorrentInjector)
+        core.injector.inject_matched_torrent = AsyncMock(return_value=True)
+        core.database.load_undownloaded_torrents = AsyncMock(
+            return_value=[
+                ScanResult(
+                    client_key="qbt",
+                    local_torrent_hash=f"hash{i}",
+                    site_host=host,
+                    matched_torrent_id=str(i),
+                )
+                for i, host in enumerate(["libble.me"] * 3 + ["redacted.sh"])
+            ]
+        )
+        core.database.mark_torrent_downloaded = AsyncMock()
+        return apis
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            RateLimitedException("Daily download limit reached"),
+            ConnectionFailedException("TimeoutError"),
+        ],
+    )
+    async def test_stops_at_the_first_refusal_for_that_site_only(
+        self, core: NemorosaCore, sites: dict, error: Exception
+    ) -> None:
+        sites["libble.me"].download_torrent.side_effect = [
+            MagicMock(),
+            error,
+        ]
+
+        await core.retry_undownloaded_torrents()
+
+        assert sites["libble.me"].download_torrent.await_count == 2
+        assert sites["redacted.sh"].download_torrent.await_count == 1
+        assert core.database.mark_torrent_downloaded.await_count == 2
+
+    async def test_next_run_asks_again(self, core: NemorosaCore, sites: dict) -> None:
+        sites["libble.me"].download_torrent.side_effect = RateLimitedException("no")
+
+        await core.retry_undownloaded_torrents()
+        await core.retry_undownloaded_torrents()
+
+        assert sites["libble.me"].download_torrent.await_count == 2
+
+    async def test_failed_injection_is_not_downloaded_again_soon(
+        self, core: NemorosaCore, sites: dict
+    ) -> None:
+        core.injector.inject_matched_torrent.side_effect = TorrentConflictError("held")
+
+        await core.retry_undownloaded_torrents()
+        await core.retry_undownloaded_torrents()
+
+        assert sites["libble.me"].download_torrent.await_count == 3
+        assert sites["redacted.sh"].download_torrent.await_count == 1

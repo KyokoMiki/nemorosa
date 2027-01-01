@@ -28,8 +28,10 @@ TRACKER_REGISTRY: dict[str, tuple[type[GazelleAPI], TrackerSpec]] = {
     "https://redacted.sh": (
         GazelleJSONAPI,
         TrackerSpec(
-            rate_limit_max_requests=10,
-            rate_limit_period=10.0,
+            # 10 requests in 10 seconds, spread out because AsyncLimiter would
+            # allow a burst on top of the refill.
+            rate_limit_max_requests=1,
+            rate_limit_period=1.0,
             source_flag="RED",
             tracker_url="https://flacsfor.me",
             tracker_query="flacsfor.me",
@@ -38,8 +40,10 @@ TRACKER_REGISTRY: dict[str, tuple[type[GazelleAPI], TrackerSpec]] = {
     "https://orpheus.network": (
         GazelleJSONAPI,
         TrackerSpec(
-            rate_limit_max_requests=5,
-            rate_limit_period=10.0,
+            # 5 requests in 10 seconds, spread out for the same reason. Going
+            # over costs a wait of a minute.
+            rate_limit_max_requests=1,
+            rate_limit_period=2.0,
             source_flag="OPS",
             tracker_url="https://home.opsfet.ch",
             tracker_query="home.opsfet.ch",

@@ -3,6 +3,7 @@
 import posixpath
 from typing import TYPE_CHECKING
 
+import anyio
 from torf import Torrent
 
 from nemorosa import config, logger
@@ -19,7 +20,12 @@ from nemorosa.filecompare import (
     make_search_query,
     select_search_filenames,
 )
-from nemorosa.trackers import find_api_by_site_host, find_api_by_tracker
+from nemorosa.trackers import (
+    ConnectionFailedException,
+    RateLimitedException,
+    find_api_by_site_host,
+    find_api_by_tracker,
+)
 
 from .injector import TorrentInjector
 from .models import (
@@ -41,6 +47,10 @@ if TYPE_CHECKING:
     from nemorosa.db import NemorosaDatabase
     from nemorosa.notifier import Notifier
     from nemorosa.trackers import GazelleAPI
+
+# A torrent that downloads and cannot be injected, usually because the client
+# holds it already, would be downloaded again on every run.
+FAILED_INJECTION_WAIT = 24 * 60 * 60
 
 
 class NemorosaCore:
@@ -70,6 +80,7 @@ class NemorosaCore:
         self.target_apis = target_apis
         self.notifier = notifier
         self.stats = ProcessorStats()
+        self._no_retry_before: dict[tuple[str, str, str], float] = {}
 
     async def _search_torrent_by_filename_in_client(
         self, torrent_fdict: dict[str, int]
@@ -353,11 +364,35 @@ class NemorosaCore:
             logger.success(".torrent files downloaded: %d", self.stats.downloaded)
             logger.section("===== Torrent Processing Complete =====")
 
+    async def _find_in_clients(
+        self, torrent_hash: str
+    ) -> "tuple[TorrentClient | None, ClientTorrentInfo | None]":
+        """Find the client that holds a torrent.
+
+        Args:
+            torrent_hash: Infohash of the local torrent.
+
+        Returns:
+            The client and its torrent, or (None, None).
+        """
+        for torrent_client in self.torrent_clients:
+            info = await torrent_client.get_torrent_info(
+                torrent_hash, fields=["name", "download_dir", "files"]
+            )
+            if info:
+                return torrent_client, info
+        return None, None
+
     async def retry_undownloaded_torrents(self):
-        """Re-download undownloaded torrents."""
+        """Re-download undownloaded torrents.
+
+        A site that refuses a download, or does not answer, is left alone for the
+        rest of the run. So this can run often and pick up a quota as it frees up.
+        """
         logger.section("===== Retrying Undownloaded Torrents =====")
 
         retry_stats = ProcessorStats()
+        skipped_sites: set[str] = set()
 
         try:
             undownloaded_torrents = await self.database.load_undownloaded_torrents()
@@ -369,6 +404,17 @@ class NemorosaCore:
             logger.info("Found %d undownloaded torrents", len(undownloaded_torrents))
 
             for undownloaded in undownloaded_torrents:
+                key = (
+                    undownloaded.client_key,
+                    undownloaded.local_torrent_hash,
+                    undownloaded.site_host,
+                )
+                if (
+                    undownloaded.site_host in skipped_sites
+                    or self._no_retry_before.get(key, 0.0) > anyio.current_time()
+                ):
+                    continue
+
                 retry_stats.attempted += 1
                 total = len(undownloaded_torrents)
                 torrent_id = str(undownloaded.matched_torrent_id)
@@ -396,16 +442,9 @@ class NemorosaCore:
                     logger.debug("Using API instance: %s", api_instance.server)
 
                     # Find the client that has this torrent
-                    local_torrent_info = None
-                    owning_client = None
-                    for torrent_client in self.torrent_clients:
-                        local_torrent_info = await torrent_client.get_torrent_info(
-                            undownloaded.local_torrent_hash,
-                            fields=["name", "download_dir", "files"],
-                        )
-                        if local_torrent_info:
-                            owning_client = torrent_client
-                            break
+                    owning_client, local_torrent_info = await self._find_in_clients(
+                        undownloaded.local_torrent_hash
+                    )
 
                     if not local_torrent_info or not owning_client:
                         logger.warning(
@@ -422,6 +461,10 @@ class NemorosaCore:
                         continue
 
                     matched_torrent = await api_instance.download_torrent(torrent_id)
+                    # Taken back below when the injection succeeds.
+                    self._no_retry_before[key] = (
+                        anyio.current_time() + FAILED_INJECTION_WAIT
+                    )
 
                     success = await self.injector.inject_matched_torrent(
                         owning_client,
@@ -431,6 +474,7 @@ class NemorosaCore:
                         hash_match=False,
                     )
                     if success:
+                        self._no_retry_before.pop(key, None)
                         retry_stats.successful += 1
                         retry_stats.removed += 1
 
@@ -449,6 +493,14 @@ class NemorosaCore:
                         retry_stats.failed += 1
                         logger.error("Failed to inject torrent %s", torrent_id)
 
+                except (RateLimitedException, ConnectionFailedException) as e:
+                    retry_stats.failed += 1
+                    skipped_sites.add(undownloaded.site_host)
+                    logger.warning(
+                        "No more downloads from %s for now, leaving the rest: %s",
+                        undownloaded.site_host,
+                        e,
+                    )
                 except Exception as e:
                     retry_stats.failed += 1
                     logger.error("Error processing torrent %s: %s", torrent_id, e)

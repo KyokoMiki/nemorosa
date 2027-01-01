@@ -12,14 +12,23 @@ from html import unescape
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
+import anyio
 import msgspec
-from aiohttp import ClientSession, ClientTimeout, CookieJar, TooManyRedirects
+from aiohttp import (
+    ClientConnectionError,
+    ClientPayloadError,
+    ClientSession,
+    ClientTimeout,
+    CookieJar,
+    TooManyRedirects,
+)
 from aiolimiter import AsyncLimiter
 from tenacity import (
     before_sleep_log,
     retry,
     retry_if_exception_type,
     stop_after_attempt,
+    stop_after_delay,
     wait_exponential,
 )
 from torf import Torrent
@@ -42,9 +51,22 @@ class RequestException(Exception):
     pass
 
 
-# Reusable retry decorator for API calls
+class ConnectionFailedException(RequestException):
+    """No complete answer arrived: a timeout, or a dropped connection."""
+
+
+class RateLimitedException(RequestException):
+    """The site answered 429."""
+
+    def __init__(self, message: str, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+# Reusable retry decorator for API calls. Each attempt has retries of its own,
+# and the other sites wait for it at startup, so the time is limited too.
 _auth_retry = retry(
-    stop=stop_after_attempt(8),
+    stop=stop_after_attempt(8) | stop_after_delay(120),
     wait=wait_exponential(multiplier=0.4, max=60),
     before_sleep=before_sleep_log(logging.getLogger("nemorosa"), logging.WARNING),
     retry=retry_if_exception_type(RequestException),
@@ -88,6 +110,13 @@ class GazelleBase(ABC):
     _api_endpoint: str = "/ajax.php"
     _api_action_key: str = "action"
     _auth_action: str = "index"
+
+    # A longer wait means a quota rather than a burst, so give up instead.
+    _max_rate_limit_wait: float = 120.0
+    _request_attempts: int = 3
+
+    # Seconds to wait after a failed connection, times the failures so far.
+    _connection_retry_wait: float = 5.0
 
     # Whether this tracker provides exact byte-level sizes from search
     # results and file lists. False means sizes are approximate (parsed
@@ -366,6 +395,9 @@ class GazelleBase(ABC):
     ) -> bytes:
         """Send HTTP GET request and return response content.
 
+        A failed connection is tried again. A rate limit is waited out when the
+        site says how long, within reason.
+
         Args:
             url (str): Request URL.
             params (dict[str, Any] | None, optional): Query parameters.
@@ -376,8 +408,38 @@ class GazelleBase(ABC):
             bytes: Response content.
 
         Raises:
+            ConnectionFailedException: If the connection keeps failing.
+            RateLimitedException: If the wait is unknown, too long, or repeated.
             RequestException: If request fails and check_status_code is True.
         """
+        for attempt in range(1, self._request_attempts + 1):
+            try:
+                return await self._request_once(url, params, check_status_code)
+            except ConnectionFailedException as e:
+                if attempt == self._request_attempts:
+                    raise
+                wait = self._connection_retry_wait * attempt
+                logger.debug("%s: %s. Retrying in %ss", self.server, e, wait)
+                await anyio.sleep(wait)
+            except RateLimitedException as e:
+                wait = e.retry_after
+                if (
+                    wait is None
+                    or wait > self._max_rate_limit_wait
+                    or attempt == self._request_attempts
+                ):
+                    raise
+                logger.warning("Rate limited by %s, waiting %ss", self.server, wait)
+                await anyio.sleep(wait)
+        raise AssertionError("unreachable")
+
+    async def _request_once(
+        self,
+        url: str,
+        params: dict[str, Any] | None,
+        check_status_code: bool,
+    ) -> bytes:
+        """Send one request. A 429 raises whatever check_status_code says."""
         async with self.rate_limiter:
             full_url = urljoin(self.server, url)
 
@@ -389,13 +451,23 @@ class GazelleBase(ABC):
                         chunks.append(chunk)
                     content = b"".join(chunks)
                     status = aio_response.status
+                    retry_after = aio_response.headers.get("Retry-After", "")
             except TooManyRedirects as e:
                 # Too many redirects usually means invalid/expired cookies
                 raise InvalidCredentialsException(
                     f"Too many redirects (likely invalid cookies): {e}"
                 ) from e
+            except (ClientConnectionError, ClientPayloadError, TimeoutError) as e:
+                # A timeout has no message, so name its type.
+                raise ConnectionFailedException(f"Connection failed: {e!r}") from e
             except Exception as e:
                 raise RequestException(f"Request error: {e}") from e
+
+            if status == 429:
+                raise RateLimitedException(
+                    f"HTTP 429: {content[:500]}",
+                    float(retry_after) if retry_after.isdecimal() else None,
+                )
 
             if status != 200 and check_status_code:
                 logger.debug("Status of request is %s. Aborting...", status)

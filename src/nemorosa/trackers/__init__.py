@@ -2,8 +2,10 @@
 
 from .api_common import (
     AuthMethod,
+    ConnectionFailedException,
     GazelleBase,
     InvalidCredentialsException,
+    RateLimitedException,
     RequestException,
     TorrentSearchResult,
     TrackerSpec,
@@ -25,12 +27,14 @@ from .registry import (
 
 __all__ = [
     "AuthMethod",
+    "ConnectionFailedException",
     "GazelleAPI",
     "GazelleBase",
     "GazelleGamesNet",
     "GazelleJSONAPI",
     "GazelleParser",
     "InvalidCredentialsException",
+    "RateLimitedException",
     "RequestException",
     "TRACKER_REGISTRY",
     "TorrentSearchResult",
