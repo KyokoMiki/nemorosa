@@ -19,7 +19,12 @@ from nemorosa.filecompare import (
     make_search_query,
     select_search_filenames,
 )
-from nemorosa.trackers import find_api_by_site_host, find_api_by_tracker
+from nemorosa.trackers import (
+    ConnectionFailedException,
+    RateLimitedException,
+    find_api_by_site_host,
+    find_api_by_tracker,
+)
 
 from .injector import TorrentInjector
 from .models import (
@@ -353,11 +358,35 @@ class NemorosaCore:
             logger.success(".torrent files downloaded: %d", self.stats.downloaded)
             logger.section("===== Torrent Processing Complete =====")
 
+    async def _find_in_clients(
+        self, torrent_hash: str
+    ) -> "tuple[TorrentClient | None, ClientTorrentInfo | None]":
+        """Find the client that holds a torrent.
+
+        Args:
+            torrent_hash: Infohash of the local torrent.
+
+        Returns:
+            The client and its torrent, or (None, None).
+        """
+        for torrent_client in self.torrent_clients:
+            info = await torrent_client.get_torrent_info(
+                torrent_hash, fields=["name", "download_dir", "files"]
+            )
+            if info:
+                return torrent_client, info
+        return None, None
+
     async def retry_undownloaded_torrents(self):
-        """Re-download undownloaded torrents."""
+        """Re-download undownloaded torrents.
+
+        A site that refuses a download, or does not answer, is left alone for the
+        rest of the run. So this can run often and pick up a quota as it frees up.
+        """
         logger.section("===== Retrying Undownloaded Torrents =====")
 
         retry_stats = ProcessorStats()
+        skipped_sites: set[str] = set()
 
         try:
             undownloaded_torrents = await self.database.load_undownloaded_torrents()
@@ -369,6 +398,9 @@ class NemorosaCore:
             logger.info("Found %d undownloaded torrents", len(undownloaded_torrents))
 
             for undownloaded in undownloaded_torrents:
+                if undownloaded.site_host in skipped_sites:
+                    continue
+
                 retry_stats.attempted += 1
                 total = len(undownloaded_torrents)
                 torrent_id = str(undownloaded.matched_torrent_id)
@@ -396,16 +428,9 @@ class NemorosaCore:
                     logger.debug("Using API instance: %s", api_instance.server)
 
                     # Find the client that has this torrent
-                    local_torrent_info = None
-                    owning_client = None
-                    for torrent_client in self.torrent_clients:
-                        local_torrent_info = await torrent_client.get_torrent_info(
-                            undownloaded.local_torrent_hash,
-                            fields=["name", "download_dir", "files"],
-                        )
-                        if local_torrent_info:
-                            owning_client = torrent_client
-                            break
+                    owning_client, local_torrent_info = await self._find_in_clients(
+                        undownloaded.local_torrent_hash
+                    )
 
                     if not local_torrent_info or not owning_client:
                         logger.warning(
@@ -449,6 +474,14 @@ class NemorosaCore:
                         retry_stats.failed += 1
                         logger.error("Failed to inject torrent %s", torrent_id)
 
+                except (RateLimitedException, ConnectionFailedException) as e:
+                    retry_stats.failed += 1
+                    skipped_sites.add(undownloaded.site_host)
+                    logger.warning(
+                        "No more downloads from %s for now, leaving the rest: %s",
+                        undownloaded.site_host,
+                        e,
+                    )
                 except Exception as e:
                     retry_stats.failed += 1
                     logger.error("Error processing torrent %s: %s", torrent_id, e)
