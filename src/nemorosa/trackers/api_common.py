@@ -118,6 +118,14 @@ class GazelleBase(ABC):
     # Seconds to wait after a failed connection, times the failures so far.
     _connection_retry_wait: float = 5.0
 
+    # Errors that mean that the site does not have the torrent.
+    _not_found_errors: tuple[str, ...] = (
+        "bad parameters",
+        "bad hash parameter",
+        "bad id parameter",
+        "torrent not found",
+    )
+
     # Whether this tracker provides exact byte-level sizes from search
     # results and file lists. False means sizes are approximate (parsed
     # from human-readable strings like "154.66 MB").
@@ -343,7 +351,7 @@ class GazelleBase(ABC):
                 )
             else:
                 error = response.get(self.spec.error_key, "unknown error")
-                if error in ("bad parameters", "bad hash parameter"):
+                if error in self._not_found_errors:
                     logger.debug("No torrent found matching hash '%s'", torrent_hash)
                     return None
                 else:
