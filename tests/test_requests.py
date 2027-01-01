@@ -5,6 +5,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from aiohttp import ClientPayloadError, ServerDisconnectedError
 
 from nemorosa.trackers import (
     GazelleJSONAPI,
@@ -70,7 +71,7 @@ async def api(monkeypatch: pytest.MonkeyPatch, server: str):
     await instance.close()
 
 
-def answer(api: GazelleJSONAPI, *responses: FakeResponse) -> None:
+def answer(api: GazelleJSONAPI, *responses: FakeResponse | Exception) -> None:
     api.client.get.side_effect = responses  # type: ignore[attr-defined]
 
 
@@ -96,5 +97,24 @@ class TestRateLimit:
     async def test_stops_retrying(self, api: GazelleJSONAPI) -> None:
         answer(api, *[failure(429, "slow down", Retry_After="1") for _ in range(9)])
         with pytest.raises(RequestException):
+            await api.search_torrent_by_filename("a.flac")
+        assert api.client.get.call_count == 3  # type: ignore[attr-defined]
+
+
+@every_json_site
+class TestConnectionFailure:
+    """A dropped connection says nothing about the torrent, so ask again."""
+
+    @pytest.mark.parametrize(
+        "error",
+        [TimeoutError(), ServerDisconnectedError(), ClientPayloadError("cut short")],
+    )
+    async def test_retries(self, api: GazelleJSONAPI, error: Exception) -> None:
+        answer(api, error, error, ok(BROWSE))
+        assert len(await api.search_torrent_by_filename("a.flac")) == 1
+
+    async def test_gives_up(self, api: GazelleJSONAPI) -> None:
+        answer(api, *[TimeoutError() for _ in range(9)])
+        with pytest.raises(RequestException, match="TimeoutError"):
             await api.search_torrent_by_filename("a.flac")
         assert api.client.get.call_count == 3  # type: ignore[attr-defined]

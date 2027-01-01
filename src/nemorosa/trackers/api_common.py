@@ -14,13 +14,21 @@ from urllib.parse import urljoin, urlparse
 
 import anyio
 import msgspec
-from aiohttp import ClientSession, ClientTimeout, CookieJar, TooManyRedirects
+from aiohttp import (
+    ClientConnectionError,
+    ClientPayloadError,
+    ClientSession,
+    ClientTimeout,
+    CookieJar,
+    TooManyRedirects,
+)
 from aiolimiter import AsyncLimiter
 from tenacity import (
     before_sleep_log,
     retry,
     retry_if_exception_type,
     stop_after_attempt,
+    stop_after_delay,
     wait_exponential,
 )
 from torf import Torrent
@@ -43,6 +51,10 @@ class RequestException(Exception):
     pass
 
 
+class ConnectionFailedException(RequestException):
+    """No complete answer arrived: a timeout, or a dropped connection."""
+
+
 class RateLimitedException(RequestException):
     """The site answered 429."""
 
@@ -51,9 +63,10 @@ class RateLimitedException(RequestException):
         self.retry_after = retry_after
 
 
-# Reusable retry decorator for API calls
+# Reusable retry decorator for API calls. Each attempt has retries of its own,
+# and the other sites wait for it at startup, so the time is limited too.
 _auth_retry = retry(
-    stop=stop_after_attempt(8),
+    stop=stop_after_attempt(8) | stop_after_delay(120),
     wait=wait_exponential(multiplier=0.4, max=60),
     before_sleep=before_sleep_log(logging.getLogger("nemorosa"), logging.WARNING),
     retry=retry_if_exception_type(RequestException),
@@ -101,6 +114,9 @@ class GazelleBase(ABC):
     # A longer wait means a quota rather than a burst, so give up instead.
     _max_rate_limit_wait: float = 60.0
     _request_attempts: int = 3
+
+    # Seconds to wait after a failed connection, times the failures so far.
+    _connection_retry_wait: float = 5.0
 
     # Whether this tracker provides exact byte-level sizes from search
     # results and file lists. False means sizes are approximate (parsed
@@ -379,7 +395,8 @@ class GazelleBase(ABC):
     ) -> bytes:
         """Send HTTP GET request and return response content.
 
-        A rate limit is waited out when the site says how long, within reason.
+        A failed connection is tried again. A rate limit is waited out when the
+        site says how long, within reason.
 
         Args:
             url (str): Request URL.
@@ -391,12 +408,19 @@ class GazelleBase(ABC):
             bytes: Response content.
 
         Raises:
+            ConnectionFailedException: If the connection keeps failing.
             RateLimitedException: If the wait is unknown, too long, or repeated.
             RequestException: If request fails and check_status_code is True.
         """
         for attempt in range(1, self._request_attempts + 1):
             try:
                 return await self._request_once(url, params, check_status_code)
+            except ConnectionFailedException as e:
+                if attempt == self._request_attempts:
+                    raise
+                wait = self._connection_retry_wait * attempt
+                logger.debug("%s: %s. Retrying in %ss", self.server, e, wait)
+                await anyio.sleep(wait)
             except RateLimitedException as e:
                 wait = e.retry_after
                 if (
@@ -433,6 +457,9 @@ class GazelleBase(ABC):
                 raise InvalidCredentialsException(
                     f"Too many redirects (likely invalid cookies): {e}"
                 ) from e
+            except (ClientConnectionError, ClientPayloadError, TimeoutError) as e:
+                # A timeout has no message, so name its type.
+                raise ConnectionFailedException(f"Connection failed: {e!r}") from e
             except Exception as e:
                 raise RequestException(f"Request error: {e}") from e
 
