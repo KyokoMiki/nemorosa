@@ -15,6 +15,7 @@ from .gazelle_games import GazelleGamesNet
 from .gazelle_html import GazelleParser
 from .gazelle_json import GazelleJSONAPI
 from .jpopsuki import JPopSuki
+from .orpheus import OrpheusAPI
 
 # Type alias for API instance types
 GazelleAPI: TypeAlias = GazelleJSONAPI | GazelleParser | GazelleGamesNet | JPopSuki
@@ -28,18 +29,22 @@ TRACKER_REGISTRY: dict[str, tuple[type[GazelleAPI], TrackerSpec]] = {
     "https://redacted.sh": (
         GazelleJSONAPI,
         TrackerSpec(
-            rate_limit_max_requests=10,
-            rate_limit_period=10.0,
+            # 10 requests in 10 seconds, spread out because AsyncLimiter would
+            # allow a burst on top of the refill.
+            rate_limit_max_requests=1,
+            rate_limit_period=1.0,
             source_flag="RED",
             tracker_url="https://flacsfor.me",
             tracker_query="flacsfor.me",
         ),
     ),
     "https://orpheus.network": (
-        GazelleJSONAPI,
+        OrpheusAPI,
         TrackerSpec(
-            rate_limit_max_requests=5,
-            rate_limit_period=10.0,
+            # The real limit is the request budget, which OrpheusAPI follows.
+            # This only spreads the requests out.
+            rate_limit_max_requests=1,
+            rate_limit_period=2.0,
             source_flag="OPS",
             tracker_url="https://home.opsfet.ch",
             tracker_query="home.opsfet.ch",
