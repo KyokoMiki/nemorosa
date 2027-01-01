@@ -1,13 +1,16 @@
 """Libble implementations for nemorosa: the JSON API and the HTML pages."""
 
+import re
 from http.cookies import SimpleCookie
 from urllib.parse import urlparse
 
+import anyio
 from aiohttp import ClientSession
 from torf import Torrent
 
 from .api_common import (
     InvalidCredentialsException,
+    RateLimitedException,
     RequestException,
     TorrentSearchResult,
     TrackerSpec,
@@ -31,6 +34,15 @@ class LibbleAPI(GazelleJSONAPI):
     # deleted, because a space in their place splits "like_(part_1" in two and
     # finds nothing either.
     _query_brackets = str.maketrans("", "", "()[]{}")
+
+    # Libble allows so many downloads in 24 hours, and its refusal says when the
+    # next one is due: "Next new torrent in 9 h 43 min". This is the wait for a
+    # refusal that does not say. Shorter than an hour, so that an hourly retry
+    # always gets to ask.
+    _refused_download_wait = 30 * 60.0
+    _next_download = re.compile(r"Next new torrent in (?:(\d+) h)? ?(?:(\d+) min)?")
+
+    _no_download_before = 0.0
 
     def __init__(
         self,
@@ -74,6 +86,22 @@ class LibbleAPI(GazelleJSONAPI):
             filename.translate(self._query_brackets)
         )
 
+    def _wait_after(self, refusal: RateLimitedException) -> float:
+        """Read from a refused download how long to wait before the next one.
+
+        Args:
+            refusal: The error, which quotes the site's answer.
+
+        Returns:
+            Seconds to wait.
+        """
+        due = self._next_download.search(str(refusal))
+        if due is None or not any(due.groups()):
+            return self._refused_download_wait
+        hours, minutes = (int(part or 0) for part in due.groups())
+        # The time is given in whole minutes, so go one past it.
+        return (hours * 60 + minutes + 1) * 60.0
+
     async def download_torrent(self, torrent_id: int | str) -> Torrent:
         """Download a torrent, and learn the passkey from its announce URL.
 
@@ -85,8 +113,20 @@ class LibbleAPI(GazelleJSONAPI):
 
         Returns:
             The parsed torrent object.
+
+        Raises:
+            RateLimitedException: If the site refuses, or did so recently.
         """
-        torrent = await super().download_torrent(torrent_id)
+        if anyio.current_time() < self._no_download_before:
+            wait = self._no_download_before - anyio.current_time()
+            raise RateLimitedException(
+                f"Libble refused a download, not asking for {wait / 60:.0f} min"
+            )
+        try:
+            torrent = await super().download_torrent(torrent_id)
+        except RateLimitedException as e:
+            self._no_download_before = anyio.current_time() + self._wait_after(e)
+            raise
         if self.passkey is None:
             prefix = f"{self.spec.tracker_url}/"
             for announce in torrent.trackers.flat:

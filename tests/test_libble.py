@@ -6,7 +6,12 @@ import pytest
 from torf import Torrent
 
 from nemorosa.core.searcher import TorrentSearcher
-from nemorosa.trackers import InvalidCredentialsException, api_common, get_api_instance
+from nemorosa.trackers import (
+    InvalidCredentialsException,
+    api_common,
+    get_api_instance,
+)
+from nemorosa.trackers.api_common import RateLimitedException
 from nemorosa.trackers.libble import Libble, LibbleAPI
 
 from .test_requests import BROWSE, FakeResponse, answer, failure, ok
@@ -106,6 +111,62 @@ class TestPasskey:
             torrent_object=local_torrent, api=api
         )
         assert found == (99550, None)
+
+
+class TestDownloadQuota:
+    """Libble refuses downloads past a daily number."""
+
+    async def test_asks_once_until_the_wait_is_over(
+        self, api: LibbleAPI, local_torrent: Torrent
+    ) -> None:
+        answer(api, failure(429, "Daily download limit reached"))
+        for _ in range(2):
+            with pytest.raises(RateLimitedException):
+                await api.download_torrent(1)
+        assert api.client.get.call_count == 1  # type: ignore[attr-defined]
+
+        api._no_download_before = 0.0
+        site_copy = Torrent.copy(local_torrent)
+        site_copy.trackers = ["https://tracker.libble.me:34443/pk/announce"]
+        answer(api, FakeResponse(200, site_copy.dump(), {}))
+        assert (await api.download_torrent(1)).infohash == local_torrent.infohash
+
+    @pytest.mark.parametrize(
+        ("error", "minutes"),
+        [
+            ("Daily download limit reached. Next new torrent in 9 h 43 min", 584),
+            ("Daily download limit reached. Next new torrent in 43 min", 44),
+            ("Daily download limit reached. Next new torrent in 2 h", 121),
+            ("Daily download limit reached. Next new torrent in 0 min", 1),
+            ("Daily download limit reached. Next new torrent in a while", 30),
+            ("Daily download limit reached", 30),
+        ],
+    )
+    async def test_waits_as_long_as_the_refusal_says(
+        self,
+        api: LibbleAPI,
+        monkeypatch: pytest.MonkeyPatch,
+        error: str,
+        minutes: int,
+    ) -> None:
+        now = 1000.0
+        monkeypatch.setattr(api_common.anyio, "current_time", lambda: now)
+        answer(api, failure(429, error), failure(429, error))
+        with pytest.raises(RateLimitedException):
+            await api.download_torrent(1)
+
+        now += minutes * 60 - 1
+        with pytest.raises(RateLimitedException):
+            await api.download_torrent(1)
+        assert api.client.get.call_count == 1  # type: ignore[attr-defined]
+
+        now += 1
+        with pytest.raises(RateLimitedException):
+            await api.download_torrent(1)
+        assert api.client.get.call_count == 2  # type: ignore[attr-defined]
+
+    async def test_wait_is_shorter_than_an_hourly_retry(self) -> None:
+        assert LibbleAPI._refused_download_wait < 3600
 
 
 @pytest.fixture
